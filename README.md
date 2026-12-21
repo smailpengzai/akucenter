@@ -5,7 +5,7 @@
 「音乐播放器 + 网络电台 + 语音助手 + 养成系桌宠 + 配网门户 + 系统管理面板」。
 
 - 代码仓库：<https://github.com/smailpengzai/akucenter>
-- 当前版本：`M23-20261220-r59`（见 `deploy/bundle/VERSION`）
+- 当前版本：`M23-20261220-r60`（见 `deploy/bundle/VERSION`）
 - 开发/验证环境：Ubuntu 24.04（交叉编译），真机 `192.168.0.108`（ARMv7l，494MB 内存）
 
 > 本仓库只收录 **源码 + 运行时资源**（表情帧、音效 WAV、动画包、字体、配置与部署脚本），
@@ -18,8 +18,8 @@
 | 模块 | 能力 |
 |---|---|
 | 屏幕渲染 | 直接 `mmap /dev/fb0`（162×132 RGB565）；纯 Go 栅格化中文字形（HarmonyOS Sans SC，仿宋缺字惰性回退）、数字字体（wwDigital）；时钟页、天气、农历、CPU/内存/电量/IP、跑马灯 |
-| Web 控制台 | 单页应用（内嵌 `go:embed`，可被 `/opt/aku/akucenter/www` 磁盘目录热替换）；实时屏幕镜像（BMP/PNG）；WebSocket 状态推送；支持手机访问 |
-| 在线音乐 | 聚合 `wy / tx / kg / kw / mg / qs` 六家平台 + 自定义 JS 音源（星海、独家等）；搜索、排行榜、歌单、歌词、封面、EQ 十段调节、频谱、队列预解析、跨端状态同步；**母带 / 全景声 / Hi-Res / 无损 FLAC 全音质取链** |
+| Web 控制台 | 单页应用（内嵌 `go:embed`，可被 `/opt/aku/akucenter/www` 磁盘目录热替换）；实时屏幕镜像（BMP/PNG）；WebSocket 状态推送；十段 EQ 曲线 + DSP 增强调音面板；支持手机访问 |
+| 在线音乐 | 聚合 `wy / tx / kg / kw / mg / qs` 六家平台 + 自定义 JS 音源（星海、独家等）；搜索、排行榜、歌单、歌词、封面、EQ 十段调节 + **DSP 增强（前置增益 / 动态低音 / 立体声宽度 / 输出增益）**、频谱、队列预解析、跨端状态同步；**母带 / 全景声 / Hi-Res / 无损 FLAC 全音质取链** |
 | 网络电台 | 电台表拉取 + 本地缓存、彩色台名跑马灯、与音乐播放器合并为统一播放控制 |
 | 小智语音 | 独立进程 `akuzhi`（`xiaozhi v1` 协议）负责麦克风采集/唤醒/对话；识别文本映射为本机动作（点歌、调音量、查磁盘等），支持 MCP 工具与 OTA 激活 |
 | 养成桌宠 | 程序化绘制的机器人伙伴（多种造型：Q 版 / 初音风 `miku` / 半写实 / 真实），60+ 表情与待机/抚摸/喂食/玩耍动作，15 种合成音效，等级与状态持久化 |
@@ -65,7 +65,7 @@ Web 控制台标签页：`control`（总控）、`music`（音乐）、`radio`�
 │   └── chatclient/             #   对话客户端
 ├── deploy/
 │   ├── native/                 # 设备端 C 源码
-│   │   ├── akuplayer.c         #   音乐播放器：GStreamer → EQ → ALSA（固定 48kHz 输出、缓冲可调）
+│   │   ├── akuplayer.c         #   音乐播放器：GStreamer → EQ/DSP v2 → 软膝限幅 → ALSA（固定 48kHz、缓冲可调）
 │   │   └── akuzhi-audio.c      #   语音采集/播放小工具
 │   ├── bundle/                 # 可刷机安装包模板（install.sh 会把它装到 /opt/aku/akucenter）
 │   │   ├── bin/                #   [不入库] 编译后的 ARM 二进制（akucenter / akuzhi / akuboot）
@@ -122,7 +122,7 @@ gcc -O3 -ffast-math -mfpu=neon -mfloat-abi=hard \
 
 可用环境变量：`AUKU_OUT_RATE`（输出采样率，默认 48000）、`AUKU_RESAMPLE_Q`（重采样质量，默认 2）、
 `AUKU_BUFFER_MS`（ALSA 缓冲毫秒，默认 800）、`AUKU_SINK` / `AUKU_ALSA_DEV`（输出设备）、
-`AUKU_NO_EQ`、`AUKU_NO_SPEC`、`AUKU_STAT`、`AUKU_DUMP`。
+`AUKU_NO_EQ`（整条 EQ/DSP 旁路）、`AUKU_NO_DSP`（只跳过 r60 新模块）、`AUKU_NO_SPEC`、`AUKU_STAT`、`AUKU_DUMP`。
 
 ### 4. 打安装包
 
@@ -162,6 +162,7 @@ sudo ./install.sh --reset-data    # 升级时同时重置养成数据
 | `music_queue.json` | 播放队列持久化（含解析链接与取得时间 `resolved_at`） |
 | `sources.json` / `sources/` | 自定义音源配置与 JS 脚本 |
 | `ui.conf` / `volume.conf` | 屏幕主题/亮度、音量 |
+| `eq.json` / `eq.txt` | 十段 EQ 曲线与 DSP 增强参数（`preamp/bass/bassf/width/out`）；`eq.txt` 两行热重载 |
 | `keys.json` / `arbiter.json` / `services.json` | 按键手势、资源仲裁策略、服务列表 |
 | `www/` | 可选前端覆盖目录（放 `index.html` / `music.js` 等即可热替换内嵌版本） |
 | `sources/`、`cache`（`/dev/shm/aku-cache`） | 音源与音频缓存 |
@@ -194,8 +195,9 @@ sudo ./install.sh --reset-data    # 升级时同时重置养成数据
 4. **全音质取链（r58）**：取消对母带/全景声/Hi-Res 的降档封顶，按用户所选档位原样取链，只有音源本身没有该档位时才自然降级。
 5. **过期链接保档位（r59）**：队列里预解析链接约 16 分钟过期。队列项记录设备端 `resolved_at`，8 分钟内的新鲜链接才允许 Go 直连衔接；否则交回浏览器用全部自定义音源重新并发解析。播放中 seek/断链必须由 Go 重解析时，无损及以上先按原档位走高音质取链接口，并同步更新当前曲与队列项，界面档位与实际流保持一致。
 6. **切歌不抖动（r56）**：播放卡片各区块固定占位/固定高度、歌词与队列原地更新、pending 期间保持旧态淡出淡入，避免切歌瞬间的高度跳变。
-7. **资源互斥（arbiter）**：电台、音乐、语音、桌宠等按策略抢占音频/网络/屏幕资源，避免同时出声或抢屏。
-8. **前端热替换**：`/opt/aku/akucenter/www` 下的同名文件优先于二进制内嵌资源，改页面无需重编。
+7. **DSP 增强 v2（r60）**：对标 ViPER 常用模块的轻量自研方案——处理顺序 `前置增益 → 10 段 EQ → 动态低音低架 → 立体声宽度(M/S) → 输出增益 → 软膝限幅`，全部在现有音频探针内 float32 原地完成。动态低音按峰值包络在安静段给满、大动态自动收到 35%；参数约 60ms 平滑过渡，配置走 `eq.txt` 第二行热重载。真机实测 DSP 仅占单核 4%（动态低音+宽度+前级）~9%（叠加十段 EQ），无欠载。
+8. **资源互斥（arbiter）**：电台、音乐、语音、桌宠等按策略抢占音频/网络/屏幕资源，避免同时出声或抢屏。
+9. **前端热替换**：`/opt/aku/akucenter/www` 下的同名文件优先于二进制内嵌资源，改页面无需重编。
 
 更完整的逐版本迭代记录（M1 → M23，含每次真机数据）见：
 

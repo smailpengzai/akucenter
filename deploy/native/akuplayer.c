@@ -7,7 +7,9 @@
  *
  * 用法: akuplayer <uri> <start-pos> <spectrum-file> <eq-file>
  *   spectrum-file: 2 字节大端序号 + 16 字节幅度(0..255)，约每 85ms 更新
- *   eq-file: 一行 10 个逗号分隔的增益(dB)，运行时热重载，无需重启播放
+ *   eq-file: 第一行 10 个逗号分隔的增益(dB)；r60 起可选第二行 DSP 配置
+ *            `preamp=0;bass=0;bassf=100;width=100;out=0`（见文件末尾说明）。
+ *            整个文件运行时热重载，无需重启播放
  *
  * M21-r25 性能优化（实测 Cortex-A8 单核，48kHz 立体声 FLAC）：
  *   - 去掉 GStreamer spectrum 元素：它在真机上吃 17~19% CPU，而屏幕只有
@@ -50,6 +52,14 @@
  *     这里再把播放器进程优先提到 nice -10，让音频线程在突发时先跑。
  *   - alsasink 缓冲 400ms → 800ms，再吸收一层调度抖动（代价只是暂停/seek
  *     晚零点几秒）。AUKU_BUFFER_MS 仍可覆盖。
+ *
+ * M23-r60 DSP v2（Phase 1，对标 ViPER 常用模块的轻量自研实现）：
+ *   - eq.txt 第二行新增 key=value 配置（随第一行一起热重载）：
+ *       preamp=0;bass=0;bassf=100;width=100;out=0
+ *   - 处理顺序：前置增益 → 10 段 EQ → 动态低音低架 → 立体声宽度(M/S)
+ *     → 输出增益 → 软膝限幅，全部在现有 pad probe 内 float32 原地完成。
+ *   - 动态低音按全曲峰值包络在「大声段 35% ~ 安静段 100%」间调整，
+ *     安静时补足低频、大动态段落自动收手；AUKU_NO_DSP=1 可整组旁路。
  */
 #include <gst/gst.h>
 #include <stdio.h>
@@ -72,7 +82,7 @@ static gboolean seek_done = FALSE;
 static gdouble start_pos = 0.0;
 static GMainLoop *loop = NULL;
 static gchar *eq_path = NULL;
-static gchar eq_cache[256] = "";
+static gchar eq_cache[512] = "";
 
 /* ------------------------------------------------------------------
  * r25：自实现 10 段 peaking EQ（float biquad）
@@ -95,6 +105,7 @@ static int       eq_rate = 0;
 static gboolean  eq_ready = FALSE;
 static gboolean  eq_disabled = FALSE; /* AUKU_NO_EQ=1：调试用，完全跳过 EQ */
 static gboolean  eq_flat = FALSE;     /* 十段全 0dB：直接旁路，不做无用计算 */
+static gboolean  dsp_disabled = FALSE; /* AUKU_NO_DSP=1：跳过 DSP 增强（EQ 仍生效） */
 
 /* M22-r30：EQ 之后的峰值限幅器，替掉原来的静态 headroom 衰减 */
 #define LIM_CEIL 0.90f   /* 限幅门限 -0.9dBFS，留出采样间过冲余量 */
@@ -105,10 +116,10 @@ static float lim_rel  = 0.9999f; /* 包络释放系数 */
 static float lim_att  = 0.01f;   /* 增益下压系数 */
 static float lim_relg = 0.0001f; /* 增益回升系数 */
 static int   lim_rate = 0;
-static int   dump_fd = -1;      /* AUKU_DUMP：调试用，把处理后的 PCM 落盘 */
+static int       dump_fd = -1;      /* AUKU_DUMP：调试用，把处理后的 PCM 落盘 */
 static unsigned long long stat_frames = 0, stat_probes = 0;
-static double stat_eq_s = 0.0;
-static gboolean stat_on = FALSE;   /* AUKU_STAT=1 时每 4 秒打印一次处理速率 */
+static double stat_dsp_s = 0.0;     /* r60：整个 DSP/EQ 链路耗时（含限幅） */
+static gboolean stat_on = FALSE;   /* AUKU_STAT=1 时约每 200 个 buffer 打印一次处理速率 */
 static struct timespec stat_t0;
 /* 与 gst equalizer-10bands 一致的十段中心频率（从 30Hz 起每段翻倍）。
  * 实测 gst 的第 0 段是低搁架（30Hz）、第 9 段是高搁架（15360Hz），
@@ -119,6 +130,7 @@ static const double eq_freq[EQ_BANDS] = {
 static void eq_apply(float *pcm, int frames, int ch);
 static void eq_design(int rate);
 static void eq_ramp_step(int frames);
+static void dsp_apply(float *pcm, int frames, int ch, gboolean do_eq);
 
 /*
  * M22-r30：软膝峰值限幅。
@@ -163,6 +175,193 @@ static void lim_apply(float *pcm, int frames, int ch) {
         if (want < lim_gain) lim_gain += (want - lim_gain) * lim_att;
         else                 lim_gain += (want - lim_gain) * lim_relg;
         for (int c = 0; c < ch; c++) f[c] = lim_soft(f[c] * lim_gain);
+    }
+}
+
+/* ------------------------------------------------------------------
+ * r60：DSP v2（Phase 1）—— 前置增益 / 动态低音 / 立体声宽度 / 输出增益
+ *
+ * 配置来自 eq.txt 第二行（key=value;...），与第一行十段增益一起热重载：
+ *   preamp=+3;bass=6;bassf=110;width=130;out=0
+ * 处理顺序：preamp → 10 段 EQ → 动态低音低架 → 立体声宽度(M/S) → out
+ *          → 软膝限幅（lim_apply 统一兜底，所以任何增益组合都不会硬削）。
+ *
+ * 动态低音：低频低架增益由全曲峰值包络调制 —— 安静段给满（小音量下的
+ * 等响补偿），大动态段落降到 35%（防浑浊、少占限幅余量）；包络和增益都在
+ * buffer 粒度平滑，系数用 RBJ low-shelf（S=0.8）重算、biquad 状态连续。
+ * 立体声宽度：M=(L+R)/2，S=(L-R)/2*width；width>100 拉宽、<100 收窄，
+ * 单声道源（S=0）不受影响。所有参数约 60ms 平滑过渡，拖动不「咔」。
+ * ------------------------------------------------------------------ */
+typedef struct {
+    double preamp;   /* dB, -12..+12 */
+    double bass;     /* dB, 0..+12（动态低音最大增益） */
+    double bassf;    /* Hz, 60..200 */
+    double width;    /* %, 50..200 */
+    double out;      /* dB, -12..+12 */
+} dsp_cfg;
+
+static dsp_cfg dsp_t = {0.0, 0.0, 100.0, 100.0, 0.0}; /* 目标值（配置文件） */
+static dsp_cfg dsp_c = {0.0, 0.0, 100.0, 100.0, 0.0}; /* 当前平滑值 */
+static float     dsp_bass_state[2][EQ_MAX_CH];
+static eq_biquad dsp_bass_coef;
+static double    dsp_bass_eff = 0.0;       /* 当前生效低架增益（含动态调制） */
+static double    dsp_bass_designed = 1.0e9; /* 已算系数的增益（1e9=待重算） */
+static double    dsp_bass_f_designed = -1.0;
+static float     dsp_dyn_env = 0.0f;       /* 侧链峰值包络 */
+static int       dsp_rate = 0;
+
+static double dsp_clampd(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static gboolean dsp_is_active(void) {
+    return dsp_t.preamp != 0.0 || dsp_t.out != 0.0 ||
+           dsp_t.bass > 0.0 || dsp_t.width != 100.0;
+}
+
+/* RBJ low-shelf（与 EQ 第 0 段同族公式，S=0.8） */
+static void dsp_design_bass(double gain_db, double freq) {
+    if (dsp_rate <= 0) return;
+    double f = dsp_clampd(freq, 60.0, 200.0);
+    if (f > dsp_rate * 0.45) f = dsp_rate * 0.45;
+    double A = pow(10.0, gain_db / 40.0);
+    double w0 = 2.0 * M_PI * f / (double)dsp_rate;
+    double cw = cos(w0), sw = sin(w0);
+    double S = 0.8;
+    double alpha = sw / 2.0 * sqrt((A + 1.0 / A) * (1.0 / S - 1.0) + 2.0);
+    double sa = 2.0 * sqrt(A) * alpha;
+    double b0 = A * ((A + 1.0) - (A - 1.0) * cw + sa);
+    double b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cw);
+    double b2 = A * ((A + 1.0) - (A - 1.0) * cw - sa);
+    double a0 = (A + 1.0) + (A - 1.0) * cw + sa;
+    double a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cw);
+    double a2 = (A + 1.0) + (A - 1.0) * cw - sa;
+    dsp_bass_coef.b0 = (float)(b0 / a0);
+    dsp_bass_coef.b1 = (float)(b1 / a0);
+    dsp_bass_coef.b2 = (float)(b2 / a0);
+    dsp_bass_coef.a1 = (float)(a1 / a0);
+    dsp_bass_coef.a2 = (float)(a2 / a0);
+    dsp_bass_designed = gain_db;
+    dsp_bass_f_designed = f;
+}
+
+/* 单段 biquad（与 eq_apply 同一套 NEON 双通道 / 标量实现） */
+static void biquad_apply(float *pcm, int frames, int ch, const eq_biquad *k,
+                         float st[2][EQ_MAX_CH]) {
+    if (frames <= 0) return;
+#if defined(__ARM_NEON)
+    if (ch == 2) {
+        float32x2_t b0 = vdup_n_f32(k->b0), b1 = vdup_n_f32(k->b1), b2 = vdup_n_f32(k->b2);
+        float32x2_t a1 = vdup_n_f32(k->a1), a2 = vdup_n_f32(k->a2);
+        float32x2_t z1 = vld1_f32(st[0]), z2 = vld1_f32(st[1]);
+        float *x = pcm;
+        for (int i = 0; i < frames; i++, x += 2) {
+            float32x2_t in = vld1_f32(x);
+            float32x2_t out = vmla_f32(z1, b0, in);
+            z1 = vadd_f32(vsub_f32(vmul_f32(b1, in), vmul_f32(a1, out)), z2);
+            z2 = vsub_f32(vmul_f32(b2, in), vmul_f32(a2, out));
+            vst1_f32(x, out);
+        }
+        vst1_f32(st[0], z1);
+        vst1_f32(st[1], z2);
+        return;
+    }
+#endif
+    int nc = ch > EQ_MAX_CH ? EQ_MAX_CH : ch;
+    for (int c = 0; c < nc; c++) {
+        float z1 = st[0][c], z2 = st[1][c];
+        float *x = pcm + c;
+        for (int i = 0; i < frames; i++, x += ch) {
+            float in = *x;
+            float out = k->b0 * in + z1;
+            z1 = k->b1 * in - k->a1 * out + z2;
+            z2 = k->b2 * in - k->a2 * out;
+            *x = out;
+        }
+        st[0][c] = z1;
+        st[1][c] = z2;
+    }
+}
+
+static void dsp_apply(float *pcm, int frames, int ch, gboolean do_eq) {
+    if (frames <= 0 || ch < 1) return;
+    if (dsp_rate <= 0) dsp_rate = 48000;
+
+    /* 参数平滑：约 60ms 滑到目标值，拖动滑杆不「咔」 */
+    double k = (double)frames / ((double)dsp_rate * 0.06);
+    if (k > 1.0) k = 1.0;
+    double d;
+    d = dsp_t.preamp - dsp_c.preamp;
+    if (fabs(d) < 0.01) dsp_c.preamp = dsp_t.preamp; else dsp_c.preamp += d * k;
+    d = dsp_t.out - dsp_c.out;
+    if (fabs(d) < 0.01) dsp_c.out = dsp_t.out; else dsp_c.out += d * k;
+    d = dsp_t.width - dsp_c.width;
+    if (fabs(d) < 0.01) dsp_c.width = dsp_t.width; else dsp_c.width += d * k;
+    d = dsp_t.bass - dsp_c.bass;
+    if (fabs(d) < 0.01) dsp_c.bass = dsp_t.bass; else dsp_c.bass += d * k;
+
+    /* 1) 前置增益 + 峰值测量（动态低音侧链） */
+    float peak = 0.0f;
+    int total = frames * ch;
+    if (fabs(dsp_c.preamp) > 0.005) {
+        float g = (float)pow(10.0, dsp_c.preamp / 20.0);
+        for (int i = 0; i < total; i++) {
+            float v = pcm[i] * g;
+            pcm[i] = v;
+            float a = fabsf(v);
+            if (a > peak) peak = a;
+        }
+    } else if (dsp_c.bass > 0.02) {
+        for (int i = 0; i < total; i++) {
+            float a = fabsf(pcm[i]);
+            if (a > peak) peak = a;
+        }
+    }
+
+    /* 2) 十段 EQ（原有实现） */
+    if (do_eq) eq_apply(pcm, frames, ch);
+
+    /* 3) 动态低音（低架 + 包络调制） */
+    if (dsp_c.bass > 0.02) {
+        float decay = (float)exp(-(double)frames / ((double)dsp_rate * 0.35));
+        if (peak > dsp_dyn_env) dsp_dyn_env = peak;
+        else dsp_dyn_env *= decay;
+        double t = ((double)dsp_dyn_env - 0.125) / (0.5 - 0.125);
+        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+        double want = dsp_c.bass * (1.0 - 0.65 * t);
+        double bk = 1.0 - exp(-(double)frames / ((double)dsp_rate * 0.10));
+        dsp_bass_eff += (want - dsp_bass_eff) * bk;
+        if (fabs(dsp_bass_eff - dsp_bass_designed) > 0.03 ||
+            fabs(dsp_clampd(dsp_t.bassf, 60.0, 200.0) - dsp_bass_f_designed) > 0.5) {
+            dsp_design_bass(dsp_bass_eff, dsp_t.bassf);
+        }
+        if (dsp_bass_eff > 0.02)
+            biquad_apply(pcm, frames, ch, &dsp_bass_coef, dsp_bass_state);
+    } else {
+        dsp_bass_eff = 0.0;
+        dsp_dyn_env = 0.0f;
+        if (dsp_bass_designed < 1.0e8) {
+            memset(dsp_bass_state, 0, sizeof(dsp_bass_state));
+            dsp_bass_designed = 0.0;
+        }
+    }
+
+    /* 4) 立体声宽度（M/S，单声道源不受影响） */
+    if (ch == 2 && fabs(dsp_c.width - 100.0) > 0.05) {
+        float w = (float)(dsp_c.width / 100.0);
+        for (int i = 0; i < frames; i++) {
+            float *f = pcm + (size_t)i * 2;
+            float m = 0.5f * (f[0] + f[1]);
+            float s = 0.5f * (f[0] - f[1]) * w;
+            f[0] = m + s;
+            f[1] = m - s;
+        }
+    }
+
+    /* 5) 输出增益 */
+    if (fabs(dsp_c.out) > 0.005) {
+        float g = (float)pow(10.0, dsp_c.out / 20.0);
+        for (int i = 0; i < total; i++) pcm[i] *= g;
     }
 }
 
@@ -272,6 +471,13 @@ static GstPadProbeReturn on_audio(GstPad *pad, GstPadProbeInfo *info, gpointer d
         memset(eq_state, 0, sizeof(eq_state));
         eq_design(rate);
     }
+    if (rate != dsp_rate) {
+        dsp_rate = rate;
+        memset(dsp_bass_state, 0, sizeof(dsp_bass_state));
+        dsp_bass_designed = 1.0e9;
+        dsp_bass_f_designed = -1.0;
+        dsp_dyn_env = 0.0f;
+    }
     lim_setup(rate);
     int nframes = (int)(gst_buffer_get_size(buf) / (sizeof(float) * (size_t)ch));
     if (eq_ramp) eq_ramp_step(nframes); /* 预设切换 150ms 平滑过渡 */
@@ -279,7 +485,11 @@ static GstPadProbeReturn on_audio(GstPad *pad, GstPadProbeInfo *info, gpointer d
     float *pcm = NULL;
     GstMapInfo m;
     gboolean do_eq = eq_ready && !eq_disabled && !eq_flat;
-    if (do_eq) {
+    gboolean do_dsp = !eq_disabled && !dsp_disabled && dsp_is_active();
+    gboolean do_proc = do_eq || do_dsp;
+    struct timespec proc_t0, proc_t1;
+    if (stat_on) clock_gettime(CLOCK_MONOTONIC, &proc_t0);
+    if (do_proc) {
         GstBuffer *w = gst_buffer_make_writable(buf);
         if (w != buf) {
             GST_PAD_PROBE_INFO_DATA(info) = w;
@@ -287,26 +497,38 @@ static GstPadProbeReturn on_audio(GstPad *pad, GstPadProbeInfo *info, gpointer d
         }
         if (!gst_buffer_map(buf, &m, GST_MAP_READWRITE)) return GST_PAD_PROBE_OK;
         pcm = (float *)m.data;
-        eq_apply(pcm, nframes, ch);
+        /* r60：EQ 与新 DSP 模块统一在 dsp_apply 里按固定顺序处理，限幅最后兜底 */
+        if (do_dsp) dsp_apply(pcm, nframes, ch, do_eq);
+        else eq_apply(pcm, nframes, ch);
         lim_apply(pcm, nframes, ch);
     } else {
         lim_env = 0.0f;   /* 旁路期间复位限幅器，避免下次开 EQ 从旧的压缩状态起步 */
         lim_gain = 1.0f;
+        dsp_bass_eff = 0.0;
+        dsp_dyn_env = 0.0f;
+        if (dsp_bass_designed < 1.0e8) {
+            memset(dsp_bass_state, 0, sizeof(dsp_bass_state));
+            dsp_bass_designed = 1.0e9;
+        }
         if (!gst_buffer_map(buf, &m, GST_MAP_READ)) return GST_PAD_PROBE_OK;
         pcm = (float *)m.data;
+    }
+    if (stat_on) {
+        clock_gettime(CLOCK_MONOTONIC, &proc_t1);
+        stat_dsp_s += (proc_t1.tv_sec - proc_t0.tv_sec) + (proc_t1.tv_nsec - proc_t0.tv_nsec) / 1e9;
     }
 
     stat_frames += (unsigned long long)(m.size / (sizeof(float) * (size_t)ch));
     stat_probes++;
     if (stat_on) {
         static int tick = 0;
-        if (++tick % 200 == 0) {
+        if (++tick % 20 == 0) {
             struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
             double dt = (now.tv_sec - stat_t0.tv_sec) + (now.tv_nsec - stat_t0.tv_nsec) / 1e9;
             if (dt > 0.9) {
-                fprintf(stderr, "[stat] %.1fs: probes=%llu frames/s=%.0f eq=%.0f%%\n",
-                        dt, stat_probes, stat_frames / dt, stat_eq_s / dt * 100.0);
-                stat_frames = 0; stat_probes = 0; stat_eq_s = 0.0;
+                fprintf(stderr, "[stat] %.1fs: probes=%llu frames/s=%.0f dsp=%.0f%%\n",
+                        dt, stat_probes, stat_frames / dt, stat_dsp_s / dt * 100.0);
+                stat_frames = 0; stat_probes = 0; stat_dsp_s = 0.0;
                 stat_t0 = now;
             }
         }
@@ -430,18 +652,50 @@ static gboolean reload_eq(gpointer data) {
     if (!eq_path) return TRUE;
     FILE *f = fopen(eq_path, "r");
     if (!f) return TRUE;
-    gchar line[256] = {0};
-    if (!fgets(line, sizeof(line), f)) { fclose(f); return TRUE; }
+    gchar content[512] = {0};
+    size_t got = fread(content, 1, sizeof(content) - 1, f);
     fclose(f);
-    /* 先剥行尾换行再比较。旧版在 strip 之前 strcmp，"\n" 让它每 400ms 都
-     * 认为内容变了 → 白重算一遍 10 组 biquad 系数（真机上纯属浪费）。 */
-    g_strstrip(line);
-    if (strcmp(line, eq_cache) == 0) return TRUE;
-    g_strlcpy(eq_cache, line, sizeof(eq_cache));
-    gchar **parts = g_strsplit(line, ",", -1);
+    if (got == 0) return TRUE;
+    g_strstrip(content);
+    /* 整份内容（第一行十段 CSV + 可选第二行 DSP 配置）做缓存比较：
+     * 旧版在 strip 之前 strcmp，"\n" 让它每 400ms 都白重算一遍系数。 */
+    if (strcmp(content, eq_cache) == 0) return TRUE;
+    g_strlcpy(eq_cache, content, sizeof(eq_cache));
+
+    /* 第一行：十段增益 CSV */
+    gchar *nl = strchr(content, '\n');
+    if (nl) *nl = '\0';
+    gchar **parts = g_strsplit(content, ",", -1);
     for (gint i = 0; i < EQ_BANDS; i++)
         eq_target_db[i] = parts[i] ? atof(parts[i]) : 0.0;
     g_strfreev(parts);
+
+    /* r60 第二行（可选）：preamp=0;bass=0;bassf=100;width=100;out=0
+     * 缺省或旧版只有一行的文件 → 全部 DSP 模块旁路（与 r59 行为一致）。 */
+    dsp_cfg nt = {0.0, 0.0, 100.0, 100.0, 0.0};
+    if (nl) {
+        gchar *p = nl + 1;
+        while (*p) {
+            while (*p == ';' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (!*p) break;
+            gchar *tok = p;
+            while (*p && *p != ';' && *p != '\r' && *p != '\n') p++;
+            gboolean end = (*p == '\0');
+            if (!end) *p++ = '\0';
+            gchar *eqs = strchr(tok, '=');
+            if (eqs) {
+                *eqs = '\0';
+                double v = atof(eqs + 1);
+                if (strcmp(tok, "preamp") == 0) nt.preamp = dsp_clampd(v, -12.0, 12.0);
+                else if (strcmp(tok, "bass") == 0) nt.bass = dsp_clampd(v, 0.0, 12.0);
+                else if (strcmp(tok, "bassf") == 0) nt.bassf = dsp_clampd(v, 60.0, 200.0);
+                else if (strcmp(tok, "width") == 0) nt.width = dsp_clampd(v, 50.0, 200.0);
+                else if (strcmp(tok, "out") == 0) nt.out = dsp_clampd(v, -12.0, 12.0);
+            }
+            if (end) break;
+        }
+    }
+    dsp_t = nt;
     if (eq_rate <= 0) {
         /* 还没拿到采样率：直接套用，等首个 buffer 再设计系数 */
         memcpy(eq_db, eq_target_db, sizeof(eq_db));
@@ -647,7 +901,9 @@ int main(int argc, char **argv) {
     const gchar *nospec = getenv("AUKU_NO_SPEC");
     const gchar *noeq = getenv("AUKU_NO_EQ");
     ana_skip = (nospec && *nospec && strcmp(nospec, "0") != 0);
-    if (noeq && *noeq && strcmp(noeq, "0") != 0) eq_disabled = TRUE; /* 调试：整条 EQ 跳过 */
+    if (noeq && *noeq && strcmp(noeq, "0") != 0) eq_disabled = TRUE; /* 调试：整条 DSP/EQ 跳过 */
+    const gchar *nodsp = getenv("AUKU_NO_DSP");
+    if (nodsp && *nodsp && strcmp(nodsp, "0") != 0) dsp_disabled = TRUE; /* 只跳过 r60 新模块 */
     const gchar *st = getenv("AUKU_STAT");
     if (st && *st && strcmp(st, "0") != 0) stat_on = TRUE;
     {

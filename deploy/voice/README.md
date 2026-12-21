@@ -1455,3 +1455,45 @@ q4≈45%、q8≈55%，48k 直通≈22%，故取 q2。`AUKU_OUT_RATE=44100` 可�
   `/opt/aku/akucenter/akucenter.r58.bak`；`akuplayer` 保持 r57，未改动。
 - 注意：验证时 `/api/music/play` 传了单曲队列，设备端 `music_queue.json` 被写成
   这一首测试曲（原 50 首队列丢失），需重新添加。
+
+## 三十二、r60：DSP 增强 v2（Phase 1）—— 前置增益 / 动态低音 / 立体声宽度 / 输出增益
+
+**背景**：与 ViPER4Android 对照后确认：V4A 是 Android AudioFlinger 的闭源插件，本机（Linux/ALSA/GStreamer、单核 Cortex-A8）无法直接集成；但把常用核心模块按同架构自研进 `akuplayer` 的音频探针完全可行。r60 先落地 Phase 1 四个低成本模块，全部 float32 原地处理，不增加拷贝、不换链路。
+
+**配置与协议**
+- `eq.txt` 由一行变两行（`akuplayer` 每 400ms 热重载整份内容，行为不变）：
+  第一行仍是 10 段增益 CSV；第二行 `preamp=..;bass=..;bassf=..;width=..;out=..`，缺省/旧文件 = 全部旁路。
+- 参数范围：`preamp` -12~+12 dB、`bass` 0~+12 dB、`bassf` 60~200 Hz、`width` 50~200 %、`out` -12~+12 dB，越界直接拒绝不静默截断。
+- `eq.json` 增加 `dsp` 对象（旧版无该字段时自动补默认：宽 100%、低音分频 100Hz）；`GET/POST /api/music/eq` 支持部分提交 `{"dsp":{...}}`。
+- 关 EQ（`enabled=false`）只把 `eq.txt` 第一行写全 0，第二行 DSP 参数保留，两者独立。
+
+**信号链（`deploy/native/akuplayer.c` 的 on_audio 探针内）**
+`前置增益 → 10 段 EQ → 动态低音低架 → 立体声宽度(M/S) → 输出增益 → 软膝限幅`
+- 动态低音：RBJ low-shelf（S=0.8），增益由全曲峰值包络调制——安静段（≤-18dBFS）给满，大动态（≥-6dBFS）降到 35%，包络 350ms 释放、增益 100ms 平滑，避免小喇叭在吵闹段发浑、也少占限幅余量。
+- 立体声宽度：`M=(L+R)/2, S=(L-R)/2*width`，单声道源（S=0）不受影响；>100 拉宽声场、<100 收窄。
+- 所有增益/宽度参数约 60ms 指数平滑；低架 biquad 用 NEON 双通道，系数按 buffer 重算、状态连续不「咔」；旁路期间复位限幅与滤波器状态。
+- 调试开关：`AUKU_NO_EQ=1` 整条 EQ/DSP 旁路；`AUKU_NO_DSP=1` 只旁路 r60 新模块（EQ 照旧）；`AUKU_STAT=1` 的统计行由 `eq=` 改为 `dsp=`（整条链路耗时占比，含限幅），每 20 个 buffer 检查一次。
+
+**前端**：控制台均衡器卡片新增「DSP 增强」区（前级增益 / 动态低音 / 低音分频 / 声场宽度 / 输出增益 5 个滑杆 + 归零 + 生效摘要），拖动即 POST 热生效；关于文案与版本角标 `M23-r60` 同步更新。
+
+**真机验证（192.168.0.108，离线 fakesink 录实际输出 PCM 分析）**
+测试信号 48kHz 立体声 8s：80Hz 低音 0.06 + 1kHz 0.06（左右相差 90°）+ 8kHz。
+
+| 配置 | 80Hz 幅度 | 1kHz 中置 | 1kHz 侧向 | 侧/中比 |
+|---|---|---|---|---|
+| 基线（全旁路） | 0.0600 | 0.0424 | 0.0424 | 0.611 |
+| bass=9 | **0.1178（+5.9dB@80Hz）** | 0.0424（不变） | 0.0425 | 0.360 |
+| width=150 | 0.0600（不变） | 0.0424（不变） | **0.0636（×1.5）** | 0.916 |
+| 前级+6 / 输出-3 | 总 RMS ×**1.413（+3.0dB）**，波形形状不变 | | | |
+
+- 热重载：播放中 2.2s 把文件从「bass=9, width=100」改为「bass=0, width=160」，后段 80Hz 幅度回到 0.0600、侧向 1k 变为 0.0679（×1.6），全程无重启、无异常。
+- CPU（`AUKU_STAT`，48kHz 立体声）：旁路 `dsp=0%`；动态低音 9 + 声场 140 + 前级 3 `dsp=4%`；仅十段 EQ `dsp=8%`；十段 EQ + DSP `dsp=9%`；整进程 CPU（WAV 回放）旁路 0.5% → DSP 全开 2.4%。
+- 真机 alsasink 实播：`state: RUNNING`、`delay ≈ 37660` 帧（约 785ms），无报错。
+
+**部署**
+- `akucenter` md5 `cfcc763667d4c8f4fa88b64c2690b0d5`（备份 `/opt/aku/akucenter/akucenter.r59.bak`）。
+- `akuplayer` md5 `66826fad2aafe6e4c81f452c8a0b4a17`（备份 `/opt/aku/akucenter/bin/akuplayer.r57.bak`）。
+- 版本：`M23-20261220-r60`；包 `akucenter-m23-r60-armv7l.tar.gz`。
+- 单测：`internal/music/eq_r60_test.go`（CSV 两行 / 旧版迁移 / 范围校验 / 部分更新 / 关 EQ 保留 DSP / 重载持久化）、同步更新 `eq_r7_test.go`。
+
+**后续（Phase 2 候选，尚未实现）**：谐波激励（对标 Clarity / Spectrum Extension）、分频低音管理（小喇叭保护）、箱体校正短 FIR（对标 DDC）；每项都需先在真机做 CPU 预算与 dumped PCM 对比。

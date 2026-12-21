@@ -102,8 +102,13 @@ func TestEQEnabledToggle(t *testing.T) {
 		t.Fatalf("关闭后生效值应为全 0: %v", b)
 	}
 	csv, _ := os.ReadFile(filepath.Join(dir, "eq.txt"))
-	if strings.TrimSpace(string(csv)) != "0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0" {
-		t.Fatalf("关闭后 eq.txt 应写全 0: %q", csv)
+	// r60：eq.txt 变为两行——第一行十段全 0，第二行是 DSP 增强配置
+	lines := strings.Split(strings.TrimSpace(string(csv)), "\n")
+	if len(lines) != 2 || lines[0] != "0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0" {
+		t.Fatalf("关闭后 eq.txt 第一行应写全 0 且保留 DSP 第二行: %q", csv)
+	}
+	if !strings.HasPrefix(lines[1], "preamp=0.0;bass=0.0;bassf=100;width=100;out=0.0") {
+		t.Fatalf("eq.txt 第二行 DSP 默认值异常: %q", lines[1])
 	}
 	if got := e.snapshot()["bands"]; got != EQPresets[7].Bands {
 		t.Fatalf("关闭后曲线应保留: %v", got)

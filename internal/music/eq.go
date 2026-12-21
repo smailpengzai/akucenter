@@ -2,6 +2,8 @@ package music
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -43,10 +45,25 @@ var EQPresets = []EQProfile{
 	{"cinema", "影院", EQBands{6, 5, 2, -1, -3, 0, 2, 4, 5, 4}},
 }
 
+// DSPConfig 是 r60 DSP v2（Phase 1）的模块参数，对应 akuplayer 探针里的
+// 前置增益 → 动态低音低架 → 立体声宽度 → 输出增益；全部 0/100 时整组旁路。
+type DSPConfig struct {
+	Preamp   float64 `json:"preamp"`   // 前置增益 dB, -12..+12
+	Bass     float64 `json:"bass"`     // 动态低音最大增益 dB, 0..+12
+	BassFreq float64 `json:"bassfreq"` // 低音低架拐点 Hz, 60..200
+	Width    float64 `json:"width"`    // 立体声宽度 %, 50..200（100=原样）
+	Out      float64 `json:"out"`      // 输出增益 dB, -12..+12
+}
+
+func defaultDSP() DSPConfig {
+	return DSPConfig{Width: 100, BassFreq: 100}
+}
+
 type eqData struct {
-	Preset   string  `json:"preset"`
-	Custom   EQBands `json:"custom"`
-	Disabled bool    `json:"disabled,omitempty"` // 关掉 EQ 但保留曲线
+	Preset   string    `json:"preset"`
+	Custom   EQBands   `json:"custom"`
+	Disabled bool      `json:"disabled,omitempty"` // 关掉 EQ 但保留曲线
+	DSP      DSPConfig `json:"dsp"`                // r60：DSP 增强参数
 }
 
 // EQStore 持久化当前 EQ 选择，并把生效值写成一行 CSV 供
@@ -62,13 +79,21 @@ func newEQStore(dir string) *EQStore {
 	e := &EQStore{
 		jsonPath: filepath.Join(dir, "eq.json"),
 		csvPath:  filepath.Join(dir, "eq.txt"),
-		data:     eqData{Preset: "flat", Custom: EQPresets[0].Bands},
+		data:     eqData{Preset: "flat", Custom: EQPresets[0].Bands, DSP: defaultDSP()},
 	}
 	if b, err := os.ReadFile(e.jsonPath); err == nil {
 		var d eqData
 		if json.Unmarshal(b, &d) == nil {
 			if d.Preset == "" {
 				d.Preset = "flat"
+			}
+			// 旧版 eq.json 没有 dsp 字段：零值宽 0/拐点 0 会旁路掉宽度与低音分频，
+			// 这里补回安全默认（宽 100%、低音分频 100Hz）。
+			if d.DSP.Width == 0 {
+				d.DSP.Width = 100
+			}
+			if d.DSP.BassFreq == 0 {
+				d.DSP.BassFreq = 100
 			}
 			e.data = d
 		}
@@ -89,7 +114,8 @@ func (e *EQStore) bandsLocked() EQBands {
 }
 
 // writeCSVLocked 必须在持有 e.mu 时调用；不能复用 Current()，否则重复加锁死锁。
-// 关掉 EQ 时写全 0：akuplayer 侧看到十段全 0 就整条旁路，曲线还留在 eq.json 里。
+// 第一行是十段增益（关掉 EQ 时写全 0，akuplayer 看到全 0 就旁路十段 EQ，曲线
+// 仍保留在 eq.json 里）；r60 起第二行是 DSP 增强配置 key=value，独立于 EQ 总开关。
 func (e *EQStore) writeCSVLocked() {
 	bands := e.bandsLocked()
 	if e.data.Disabled {
@@ -99,7 +125,10 @@ func (e *EQStore) writeCSVLocked() {
 	for i, v := range bands {
 		parts[i] = strconv.FormatFloat(v, 'f', 1, 64)
 	}
-	_ = os.WriteFile(e.csvPath, []byte(strings.Join(parts, ",")+"\n"), 0o644)
+	d := e.data.DSP
+	line2 := fmt.Sprintf("preamp=%.1f;bass=%.1f;bassf=%.0f;width=%.0f;out=%.1f",
+		d.Preamp, d.Bass, d.BassFreq, d.Width, d.Out)
+	_ = os.WriteFile(e.csvPath, []byte(strings.Join(parts, ",")+"\n"+line2+"\n"), 0o644)
 }
 
 func presetBands(id string) (EQBands, bool) {
@@ -129,6 +158,7 @@ func (e *EQStore) snapshot() map[string]any {
 		"ok": true, "preset": e.data.Preset, "bands": e.bandsLocked(),
 		"custom": e.data.Custom, "presets": EQPresets,
 		"enabled": !e.data.Disabled,
+		"dsp":     e.data.DSP,
 	}
 }
 
@@ -161,6 +191,54 @@ func (e *EQStore) setEnabled(on bool) {
 	e.flush()
 }
 
+// dspPatch 允许只提交被拖动的那一个模块，其余保持原值。
+type dspPatch struct {
+	Preamp   *float64 `json:"preamp"`
+	Bass     *float64 `json:"bass"`
+	BassFreq *float64 `json:"bassfreq"`
+	Width    *float64 `json:"width"`
+	Out      *float64 `json:"out"`
+}
+
+// setDSP 校验范围（越界直接拒绝，不悄悄截断）并写入 eq.json / eq.txt。
+func (e *EQStore) setDSP(p dspPatch) error {
+	if p.Preamp != nil && (*p.Preamp < -12 || *p.Preamp > 12) {
+		return fmt.Errorf("preamp 需在 -12~+12 dB 之间")
+	}
+	if p.Bass != nil && (*p.Bass < 0 || *p.Bass > 12) {
+		return fmt.Errorf("bass 需在 0~+12 dB 之间")
+	}
+	if p.BassFreq != nil && (*p.BassFreq < 60 || *p.BassFreq > 200) {
+		return fmt.Errorf("bassfreq 需在 60~200 Hz 之间")
+	}
+	if p.Width != nil && (*p.Width < 50 || *p.Width > 200) {
+		return fmt.Errorf("width 需在 50~200%% 之间")
+	}
+	if p.Out != nil && (*p.Out < -12 || *p.Out > 12) {
+		return fmt.Errorf("out 需在 -12~+12 dB 之间")
+	}
+	round1 := func(v float64) float64 { return math.Round(v*10) / 10 }
+	e.mu.Lock()
+	if p.Preamp != nil {
+		e.data.DSP.Preamp = round1(*p.Preamp)
+	}
+	if p.Bass != nil {
+		e.data.DSP.Bass = round1(*p.Bass)
+	}
+	if p.BassFreq != nil {
+		e.data.DSP.BassFreq = math.Round(*p.BassFreq)
+	}
+	if p.Width != nil {
+		e.data.DSP.Width = math.Round(*p.Width)
+	}
+	if p.Out != nil {
+		e.data.DSP.Out = round1(*p.Out)
+	}
+	e.mu.Unlock()
+	e.flush()
+	return nil
+}
+
 func (e *EQStore) flush() {
 	e.mu.Lock()
 	b, _ := json.MarshalIndent(e.data, "", "  ")
@@ -191,9 +269,10 @@ func (p *Player) registerEQ(m *http.ServeMux) {
 	})
 	m.HandleFunc("POST /api/music/eq", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Preset  string `json:"preset"`
-			Bands   any    `json:"bands"`
-			Enabled *bool  `json:"enabled"`
+			Preset  string    `json:"preset"`
+			Bands   any       `json:"bands"`
+			Enabled *bool     `json:"enabled"`
+			DSP     *dspPatch `json:"dsp"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": "JSON 解析失败"})
@@ -220,8 +299,16 @@ func (p *Player) registerEQ(m *http.ServeMux) {
 			p.eq.setEnabled(*body.Enabled)
 			changed = true
 		}
+		// r60：DSP 增强参数可单独提交（可与 preset/bands 同批）
+		if body.DSP != nil {
+			if err := p.eq.setDSP(*body.DSP); err != nil {
+				writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			changed = true
+		}
 		if !changed {
-			writeJSON(w, map[string]any{"ok": false, "error": "缺少 preset / bands / enabled"})
+			writeJSON(w, map[string]any{"ok": false, "error": "缺少 preset / bands / enabled / dsp"})
 			return
 		}
 		writeJSON(w, p.eq.snapshot())
