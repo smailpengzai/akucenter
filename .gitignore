@@ -1,8 +1,11 @@
-# 只提交源代码：构建产物、二进制、安装包、快照、测试/调试资料一律不入库
+# 只提交源码与运行时资源：构建产物、二进制、安装包、快照、测试调试资料不入库
 *
 !.gitignore
+!.gitattributes
 !go.mod
 !go.sum
+!animation.anim
+!wwDigital.ttf
 !cmd/
 !cmd/**
 !internal/
@@ -22,16 +25,10 @@ deploy/*
 deploy/native/*
 !deploy/native/*.c
 !deploy/bundle/
-deploy/bundle/*
-!deploy/bundle/README*.md
-!deploy/bundle/VERSION
-!deploy/bundle/*.sh
-!deploy/bundle/*.service
-!deploy/bundle/voice/
-deploy/bundle/voice/*
-!deploy/bundle/voice/*.md
-!deploy/bundle/voice/*.sh
-!deploy/bundle/voice/*.service
+!deploy/bundle/**
+deploy/bundle/bin/
+deploy/bundle/**/__pycache__/
+
 !deploy/voice/
 deploy/voice/*
 !deploy/voice/*.md
@@ -45,6 +42,7 @@ deploy/testkit/*
 deploy/tools/*
 !deploy/tools/*.py
 
-!.gitattributes
-
-!.gitattributes
+# 宠物表情帧、音效包与预览素材
+!petpreview/
+!petpreview/**
+petpreview/**/__pycache__/

@@ -1,0 +1,15 @@
+{
+  "name": "小酷",
+  "level": 6,
+  "exp": 49,
+  "bond": 91,
+  "satiety": 83,
+  "mood": 99,
+  "total": 9,
+  "sound_on": false,
+  "sound_boost": false,
+  "auto_sound": false,
+  "mode": "buddy",
+  "born": "2026-11-07T16:00:00+08:00",
+  "last_seen": "2026-11-07T18:44:11.7105545+08:00"
+}

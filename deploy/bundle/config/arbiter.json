@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "auto_resume": true,
+  "interval_ms": 1000,
+  "claims": {
+    "bluetooth": {
+      "priority": 50,
+      "managed": true,
+      "auto_resume": true
+    }
+  }
+}

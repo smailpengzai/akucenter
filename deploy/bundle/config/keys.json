@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "grab_on_pet": true,
+  "power_device": "/dev/input/event0",
+  "volume_device": "/dev/input/event1"
+}

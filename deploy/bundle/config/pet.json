@@ -1,0 +1,16 @@
+{
+  "name": "小酷",
+  "level": 4,
+  "exp": 47,
+  "bond": 100,
+  "satiety": 0,
+  "mood": 0,
+  "total": 112,
+  "sound_on": false,
+  "sound_boost": false,
+  "auto_sound": false,
+  "mode": "buddy",
+  "style": "miku",
+  "born": "2026-11-07T17:20:42.396661758+08:00",
+  "last_seen": "2026-11-10T00:46:21.572431071+08:00"
+}
