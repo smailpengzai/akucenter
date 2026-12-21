@@ -2,6 +2,7 @@
 *
 !.gitignore
 !.gitattributes
+!README.md
 !go.mod
 !go.sum
 !animation.anim
