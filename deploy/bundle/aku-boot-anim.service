@@ -1,0 +1,19 @@
+# AKU Center M20-r2 · 开机动画单元模板
+# install.sh 会把 __PREFIX__ 替换成实际安装目录。
+# 必须严格排在 akucenter 之前：动画播完才把 /dev/fb0 交给 Go 渲染器。
+[Unit]
+Description=AKU Center M20 boot animation (before akucenter takes fb0)
+After=local-fs.target
+Before=akucenter.service
+ConditionPathExists=/dev/fb0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=__PREFIX__/extras/aku-boot-anim.sh
+TimeoutStartSec=25
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

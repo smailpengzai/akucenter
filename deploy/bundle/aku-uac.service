@@ -1,0 +1,20 @@
+# AKU Center M20-r2 · USB 声卡直放（替代 sys_boot 的 GAudio 按键页）
+# install.sh 会把 __PREFIX__ 替换成实际安装目录。
+# 默认不 enable，按需由控制台按钮 / 机身电源键四连击 / Web API 启停。
+[Unit]
+Description=AKU USB speaker (UAC gadget + arecord to aplay direct playback)
+After=sound.target
+ConditionPathExists=__PREFIX__/extras/uac/audio_start.sh
+
+[Service]
+Type=simple
+WorkingDirectory=__PREFIX__/extras/uac
+ExecStart=/bin/bash __PREFIX__/extras/uac/audio_start.sh
+ExecStopPost=/bin/bash __PREFIX__/extras/uac/aku-uac-stop.sh
+KillMode=control-group
+Restart=no
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

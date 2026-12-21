@@ -1,0 +1,18 @@
+[Unit]
+Description=AKU Center M1 - Go framebuffer renderer
+After=network.target
+Conflicts=sysboot.service showtime.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/aku/akucenter
+# 单核小内存设备：放宽 GC 触发阈值，减少回收次数（常驻仅十余 MB）
+Environment=GOGC=200
+ExecStart=/opt/aku/akucenter/akucenter -addr :8090
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:/opt/aku/akucenter/akucenter.log
+StandardError=append:/opt/aku/akucenter/akucenter.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,38 @@
+# AKU Center M20 · systemd 单元模板
+# install.sh 会把 __PREFIX__ / __PORT__ 替换成实际值再写到 /etc/systemd/system/akucenter.service
+# 所有字体、图标、配置、音效都指向安装目录，不依赖原厂 /opt/aku/showtime。
+[Unit]
+Description=AKU Center M20 - Go framebuffer renderer (self-contained bundle)
+After=network.target aku-boot-anim.service
+Conflicts=sysboot.service showtime.service
+
+[Service]
+Type=simple
+WorkingDirectory=__PREFIX__
+# 单核小内存设备：放宽 GC 触发阈值，减少回收次数（常驻仅十余 MB）
+Environment=GOGC=200
+ExecStart=__PREFIX__/akucenter \
+  -addr :__PORT__ \
+  -font-cn __PREFIX__/fonts/HarmonyOS_Sans_SC_Regular.ttf \
+  -font-digital __PREFIX__/fonts/wwDigital.ttf \
+  -icons __PREFIX__/icons \
+  -station-yaml __PREFIX__/tqstation1.yaml \
+  -city-conf __PREFIX__/akutq_city.conf \
+  -ui-conf __PREFIX__/ui.conf \
+  -arbiter-conf __PREFIX__/arbiter.json \
+  -services-conf __PREFIX__/services.json \
+  -keys-conf __PREFIX__/keys.json \
+  -pet-conf __PREFIX__/pet.json \
+  -pet-sounds __PREFIX__/sounds \
+  -pet-emotions /opt/aku/web/emotions \
+  -fm-cache __PREFIX__/fm.json \
+  -anim __PREFIX__/assets/animation.anim \
+  -uac-dir __PREFIX__/extras/uac \
+  -legacy-port :8080
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:__PREFIX__/akucenter.log
+StandardError=append:__PREFIX__/akucenter.log
+
+[Install]
+WantedBy=multi-user.target

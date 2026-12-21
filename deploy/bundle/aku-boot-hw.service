@@ -1,0 +1,18 @@
+# AKU Center M22-r23 · 开机硬件保障单元模板
+# install.sh 会把 __PREFIX__ 替换成实际安装目录。
+# 独立于 sysboot：开机唤醒功放（蓝牙整链已下架，这里不再依赖 bluetooth.service）。
+[Unit]
+Description=AKU Center M22 boot hardware bring-up (amplifier only, no sysboot)
+After=network.target sound.target
+ConditionPathExists=__PREFIX__/extras/aku-boot-hw.sh
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=__PREFIX__/extras/aku-boot-hw.sh
+TimeoutStartSec=180
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

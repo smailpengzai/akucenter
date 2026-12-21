@@ -1,0 +1,28 @@
+[Unit]
+Description=akuzhi - 小智语音助手（Go 重写，替代 /opt/aku/xiaozhi 闭源三件套）
+Documentation=file:///opt/aku/akucenter/README-voice.md
+After=network-online.target akucenter.service sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/aku/akucenter
+# -api 指向 akucenter 控制面：语音触发的每个动作最终都落成它的 /api/*
+# -http 是电源键/脚本触发入口，只监听回环
+ExecStart=/opt/aku/akucenter/bin/akuzhi \
+    -dir /opt/aku/akucenter \
+    -api http://127.0.0.1:80 \
+    -http 127.0.0.1:8099 \
+    -bw mb
+# 调试开关写在 /opt/aku/akucenter/akuzhi.env（可空）：例如
+#   AKUZHI_FAKE_MIC=/tmp/v/say_next.wav   用文件替代麦克风，便于远程验收
+EnvironmentFile=-/opt/aku/akucenter/akuzhi.env
+Restart=always
+RestartSec=4
+# 语音要抢在渲染之前拿到 CPU：单核 A7 上一点优先级就能少很多卡顿
+Nice=-5
+# 音频桥需要直接打开 hw:0,0
+SupplementaryGroups=audio
+
+[Install]
+WantedBy=multi-user.target

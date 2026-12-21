@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f2f4f6">
+<title>AKU 配网</title>
+<style>
+:root{
+  --bg:#eef1f4; --card:#fff; --ink:#171a1e; --dim:#6b7280; --line:#e6e9ed;
+  --accent:#171a1e; --accent-ink:#fff; --soft:#f1f3f5; --warn:#b45309; --ok:#0f7b4f;
+  --shadow:0 1px 2px rgba(16,24,40,.04),0 8px 24px rgba(16,24,40,.06);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --bg:#101216; --card:#191c21; --ink:#e9ebef; --dim:#9aa1ab; --line:#272b32;
+    --accent:#e9ebef; --accent-ink:#14171b; --soft:#20242a; --warn:#f0b35e; --ok:#5ed39b;
+    --shadow:0 1px 2px rgba(0,0,0,.4),0 10px 30px rgba(0,0,0,.35);
+  }
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0}
+body{
+  background:var(--bg); color:var(--ink);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  padding:calc(18px + env(safe-area-inset-top)) 14px calc(24px + env(safe-area-inset-bottom));
+}
+.wrap{max-width:460px;margin:0 auto}
+.brand{display:flex;align-items:center;gap:11px;padding:2px 2px 16px}
+.logo{width:42px;height:42px;border-radius:13px;flex:none;display:grid;place-items:center;
+  background:linear-gradient(145deg,#2a2f37,#0f1216);color:#fff;font:700 13px/1 ui-monospace,Consolas,monospace;letter-spacing:.5px}
+@media (prefers-color-scheme: dark){.logo{background:linear-gradient(145deg,#3a4049,#22262c)}}
+.brand h1{margin:0;font-size:17px;font-weight:650;letter-spacing:.2px}
+.brand p{margin:2px 0 0;font-size:11.5px;color:var(--dim)}
+.card{background:var(--card);border-radius:15px;box-shadow:var(--shadow);overflow:hidden;margin-bottom:12px}
+.pad{padding:15px 16px}
+.hd{display:flex;align-items:center;gap:8px;padding:13px 16px 9px;font-size:12px;color:var(--dim);font-weight:600;letter-spacing:.3px}
+.hd .sp{flex:1}
+.pill{font-size:10.5px;padding:3px 8px;border-radius:999px;background:var(--soft);color:var(--dim);font-weight:600;flex:none}
+.pill.on{background:rgba(15,123,79,.12);color:var(--ok)}
+@media (prefers-color-scheme: dark){.pill.on{background:rgba(94,211,155,.14)}}
+
+/* 当前热点 */
+.hero{display:flex;align-items:center;gap:12px}
+.hero .dot{width:9px;height:9px;border-radius:50%;background:var(--ok);flex:none;box-shadow:0 0 0 4px rgba(15,123,79,.10)}
+.hero .t{flex:1;min-width:0}
+.hero .t b{display:block;font-size:15.5px;font-weight:650;letter-spacing:.3px}
+.hero .t span{display:block;font-size:11.5px;color:var(--dim);margin-top:2px}
+
+/* 上次结果 */
+.last{margin:0 16px 13px;padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55}
+.last.ok{background:rgba(15,123,79,.10);color:var(--ok)}
+.last.err{background:rgba(180,83,9,.10);color:var(--warn)}
+@media (prefers-color-scheme: dark){
+  .last.ok{background:rgba(94,211,155,.12)} .last.err{background:rgba(240,179,94,.12)}
+}
+
+/* 列表行 */
+.row{display:flex;align-items:center;gap:11px;padding:12px 16px;border-top:1px solid var(--line);min-height:56px}
+.row:first-child{border-top:0}
+.row .nm{flex:1;min-width:0;font-size:14px;font-weight:520;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .sub{font-size:11px;color:var(--dim);margin-top:1px}
+.bars{display:flex;align-items:flex-end;gap:2.5px;width:22px;height:16px;flex:none}
+.bars i{flex:1;background:var(--line);border-radius:1.5px;min-height:3px}
+.bars i.on{background:var(--ink)}
+.bars i.on.low{background:var(--warn)}
+.lock{width:13px;height:13px;flex:none;opacity:.45}
+.btn{
+  border:0;border-radius:9px;padding:8px 14px;font:600 12.5px/1 inherit;cursor:pointer;flex:none;
+  background:var(--soft);color:var(--ink);transition:opacity .15s,transform .06s;
+}
+.btn:active{transform:scale(.97)}
+.btn.primary{background:var(--accent);color:var(--accent-ink)}
+.btn:disabled{opacity:.45}
+.btn.wide{width:100%;padding:12px;font-size:13.5px;border-radius:11px}
+
+/* 密码展开 */
+.pw{display:flex;gap:8px;padding:0 16px 13px;background:var(--soft);align-items:center}
+.pw input{flex:1;min-width:0}
+input[type=text],input[type=password]{
+  width:100%;font:13.5px/1.2 inherit;padding:10px 12px;border:1px solid var(--line);
+  border-radius:9px;outline:none;background:var(--card);color:var(--ink);
+}
+input:focus{border-color:var(--ink)}
+.row-actions{display:flex;gap:7px;flex:none}
+
+.empty{padding:22px 16px;text-align:center;font-size:12.5px;color:var(--dim);line-height:1.7}
+details{border-top:1px solid var(--line)}
+details summary{list-style:none;cursor:pointer;padding:12px 16px;font-size:12.5px;color:var(--dim);display:flex;align-items:center;gap:6px}
+details summary::-webkit-details-marker{display:none}
+details summary::before{content:"";width:6px;height:6px;border-right:1.5px solid var(--dim);border-bottom:1.5px solid var(--dim);transform:rotate(-45deg);transition:transform .18s}
+details[open] summary::before{transform:rotate(45deg)}
+.form{padding:0 16px 14px;display:flex;flex-direction:column;gap:9px}
+.chk{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--dim)}
+.hint{font-size:11.5px;color:var(--dim);line-height:1.75;padding:0 18px 16px}
+.hint code{font:11px/1 ui-monospace,Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:5px}
+
+/* 连接遮罩 */
+.mask{position:fixed;inset:0;background:var(--bg);display:none;place-items:center;z-index:50;padding:24px}
+.mask.on{display:grid}
+.mask .box{text-align:center;max-width:330px}
+.spin{width:34px;height:34px;margin:0 auto 16px;border:2.5px solid var(--line);border-top-color:var(--ink);border-radius:50%;animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.mask b{display:block;font-size:15px;font-weight:650;margin-bottom:7px}
+.mask p{margin:0;font-size:12.5px;color:var(--dim);line-height:1.7}
+.mask .big{font-size:30px;margin-bottom:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">
+    <div class="logo">AKU</div>
+    <div>
+      <h1>设备配网</h1>
+      <p id="brandSub">设备没有联网，正在等你告诉它连哪个 WiFi</p>
+    </div>
+  </div>
+
+  <section class="card">
+    <div class="pad hero">
+      <span class="dot"></span>
+      <div class="t">
+        <b id="apName">—</b>
+        <span id="apSub">正在读取热点信息…</span>
+      </div>
+      <span class="pill on" id="apPill">已开启</span>
+    </div>
+    <div id="lastBox" class="last" hidden></div>
+  </section>
+
+  <section class="card">
+    <div class="hd"><span>已保存的网络</span><span class="sp"></span><span id="savedTip" class="pill">读取中</span></div>
+    <div id="savedList"><div class="empty">读取中…</div></div>
+  </section>
+
+  <section class="card">
+    <div class="hd"><span>附近的 WiFi</span><span class="sp"></span>
+      <button class="btn" id="scanBtn">扫描</button>
+    </div>
+    <div id="apList"><div class="empty">点右上角「扫描」找网络<br>（扫描时热点会短暂停顿）</div></div>
+  </section>
+
+  <section class="card">
+    <details id="manual">
+      <summary>手动输入网络名称（隐藏 WiFi 用这里）</summary>
+      <div class="form" style="padding-top:4px">
+        <input type="text" id="mSSID" placeholder="SSID，区分大小写" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <input type="password" id="mPw" placeholder="密码，开放网络留空" autocomplete="off">
+        <button class="btn wide primary" id="mBtn">连接</button>
+      </div>
+    </details>
+  </section>
+
+  <div class="hint">
+    连上 WiFi 后这个热点会自动关闭，设备随即接入你家的网络。如果输错密码，热点会在十几秒内重新出现，<b>这次失败的网络不会被保存</b>，重新输一次就行。<br>
+    配好以后，同一网络里的手机 / 电脑用 <code>aku.local</code> 或设备的 IP 打开控制台即可。
+  </div>
+</div>
+
+<div class="mask" id="mask">
+  <div class="box">
+    <div class="spin" id="maskSpin"></div>
+    <div class="big" id="maskIcon" hidden></div>
+    <b id="maskTitle">正在连接…</b>
+    <p id="maskText">热点会先关闭再重新连网，手机短暂断网是正常的。</p>
+  </div>
+</div>
+
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  }
+  function jget(u){
+    return fetch(u, {cache:'no-store'}).then(function(r){ return r.json(); });
+  }
+  function bars(q){
+    q = Math.max(0, Math.min(100, Number(q) || 0));
+    var lv = q >= 75 ? 4 : q >= 50 ? 3 : q >= 25 ? 2 : q > 0 ? 1 : 0;
+    var h = '<span class="bars">';
+    for (var i = 1; i <= 4; i++) {
+      h += '<i class="' + (i <= lv ? ('on' + (q < 40 ? ' low' : '')) : '') + '" style="height:' + (4 + i * 3) + 'px"></i>';
+    }
+    return h + '</span>';
+  }
+  var LOCK = '<svg class="lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>';
+
+  var aps = [], saved = [], pwFor = '', busy = false, timer = null;
+
+  function showLast(r){
+    if (!r) return;
+    var box = $('lastBox');
+    box.hidden = false;
+    box.className = 'last ' + (r.ok ? 'ok' : 'err');
+    var when = '';
+    try { when = new Date(r.at).toLocaleString(); } catch(e){}
+    box.textContent = (r.ok ? '上次已连上「' + r.ssid + '」' : '上次连「' + r.ssid + '」失败：' + r.msg) +
+      (when ? ' · ' + when : '');
+  }
+
+  // 忘了某条已保存的网络。密码错的 profile 就靠这个清掉 —— 它不会自己消失。
+  function forget(uuid, ssid){
+    if (!uuid || busy) return;
+    if (!confirm('忘记「' + ssid + '」？\n设备不再自动连接它，保存的密码也会一起删掉。')) return;
+    busy = true;
+    fetch('/api/hotspot/forget', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({uuid: uuid})
+    }).then(function(r){ return r.json(); }).then(function(d){
+      busy = false;
+      if (!d.ok) { alert(d.error || '删除失败'); return; }
+      loadSaved();
+    }).catch(function(){
+      busy = false;
+      alert('删除失败：热点可能已经关了，重连后再试');
+    });
+  }
+
+  function renderSaved(list){
+    saved = list || [];
+    $('savedTip').textContent = saved.length ? saved.length + ' 条' : '还没有';
+    if (!saved.length) {
+      $('savedList').innerHTML = '<div class="empty">设备还没保存过任何 WiFi</div>';
+      return;
+    }
+    $('savedList').innerHTML = saved.map(function(n, i){
+      return '<div class="row" data-i="' + i + '">' +
+        '<div class="nm">' + esc(n.ssid || n.name) +
+          '<div class="sub">' + (n.active ? '当前连接' : (n.autoconnect ? '开机自动连接' : '已保存')) + '</div></div>' +
+        (n.active ? '<span class="pill on">在用</span>' :
+          '<div class="row-actions">' +
+            '<button class="btn primary" data-act="go">连接</button>' +
+            '<button class="btn" data-act="del">忘记</button>' +
+          '</div>') +
+        '</div>';
+    }).join('');
+    Array.prototype.forEach.call($('savedList').querySelectorAll('[data-act="go"]'), function(b){
+      b.onclick = function(){
+        var n = saved[Number(b.closest('.row').dataset.i)];
+        doConnect(n.ssid, '', false, true);
+      };
+    });
+    Array.prototype.forEach.call($('savedList').querySelectorAll('[data-act="del"]'), function(b){
+      b.onclick = function(){
+        var n = saved[Number(b.closest('.row').dataset.i)];
+        forget(n.uuid, n.ssid || n.name);
+      };
+    });
+  }
+
+  function renderAps(){
+    if (!aps.length) {
+      $('apList').innerHTML = '<div class="empty">没扫到网络<br>确认路由器开着 2.4GHz，再点一次扫描</div>';
+      return;
+    }
+    var h = '';
+    aps.forEach(function(a, i){
+      var tag = a.security ? String(a.security).split(' ').pop() : '开放';
+      h += '<div class="row" data-i="' + i + '">' + bars(a.signal) +
+        '<div class="nm">' + esc(a.ssid) +
+          '<div class="sub">' + (a.active ? '已连接' : (a.band || '') + ' · ' + esc(tag)) + '</div></div>' +
+        (a.saved ? '<span class="pill">已保存</span>' : '') +
+        (a.active ? '' : '<button class="btn primary" data-act="join">连接</button>') +
+      '</div>';
+      if (pwFor === a.ssid && !a.open) {
+        h += '<div class="pw" data-i="' + i + '">' +
+          '<input type="password" class="pw-in" placeholder="' +
+            (a.saved ? '已保存 · 留空＝用原密码' : '「' + esc(a.ssid) + '」的密码') +
+          '" autocomplete="off">' +
+          '<button class="btn primary" data-act="ok">连接</button>' +
+          '<button class="btn" data-act="cancel">取消</button></div>';
+      }
+    });
+    $('apList').innerHTML = h;
+
+    Array.prototype.forEach.call($('apList').querySelectorAll('.row'), function(row){
+      var i = Number(row.dataset.i), a = aps[i];
+      var b = row.querySelector('[data-act="join"]');
+      if (!b) return;
+      b.onclick = function(){
+        if (a.open) { doConnect(a.ssid, '', false); return; }
+        // 已保存的加密网络也展开密码框：密码错了只能在这里重输，
+        // 否则永远拿旧密码重试。
+        pwFor = a.ssid; renderAps();
+        var inp = $('apList').querySelector('.pw-in');
+        if (inp) { inp.focus(); }
+      };
+    });
+    Array.prototype.forEach.call($('apList').querySelectorAll('.pw'), function(box){
+      var a = aps[Number(box.dataset.i)];
+      var inp = box.querySelector('.pw-in');
+      box.querySelector('[data-act="ok"]').onclick = function(){ doConnect(a.ssid, inp.value, false); };
+      box.querySelector('[data-act="cancel"]').onclick = function(){ pwFor = ''; renderAps(); };
+      inp.onkeydown = function(e){ if (e.key === 'Enter') { doConnect(a.ssid, inp.value, false); } };
+    });
+  }
+
+  function loadState(){
+    return jget('/api/hotspot/state').then(function(d){
+      var s = d.state || {};
+      $('apName').textContent = s.ssid || '—';
+      $('apSub').textContent = s.active
+        ? (s.clients > 0 ? s.clients + ' 台设备已连上这个热点' : '等待手机连接 · 网关 ' + (s.ip || '10.42.0.1'))
+        : '热点已关闭';
+      $('apPill').textContent = s.active ? '已开启' : '已关闭';
+      $('apPill').className = 'pill' + (s.active ? ' on' : '');
+      if (s.last) showLast(s.last);
+      if (s.sta && s.sta.connected) {
+        $('brandSub').textContent = '设备已连上「' + (s.sta.ssid || 'WiFi') + '」' + (s.sta.ip ? '（' + s.sta.ip + '）' : '');
+      }
+    }).catch(function(){});
+  }
+
+  function loadSaved(){
+    return jget('/api/hotspot/saved').then(function(d){ renderSaved(d.list); }).catch(function(){});
+  }
+
+  function scan(){
+    if (busy) return;
+    busy = true;
+    var b = $('scanBtn');
+    b.disabled = true; b.textContent = '扫描中';
+    $('apList').innerHTML = '<div class="empty">正在扫描，热点会停顿几秒…</div>';
+    jget('/api/hotspot/scan').then(function(d){
+      if (!d.ok) throw new Error(d.error || '扫描失败');
+      aps = d.list || []; pwFor = '';
+      renderAps();
+    }).catch(function(e){
+      $('apList').innerHTML = '<div class="empty">' + esc(e.message || '扫描失败') + '<br>稍等一下再试</div>';
+    }).then(function(){
+      busy = false; b.disabled = false; b.textContent = '扫描';
+    });
+  }
+
+  function maskOn(title, text, icon){
+    $('maskTitle').textContent = title;
+    $('maskText').textContent = text;
+    $('maskSpin').hidden = !!icon;
+    $('maskIcon').hidden = !icon;
+    $('maskIcon').textContent = icon || '';
+    $('mask').classList.add('on');
+  }
+  function maskOff(){ $('mask').classList.remove('on'); }
+
+  function doConnect(ssid, pw, hidden, fromSaved){
+    if (busy) return;
+    ssid = String(ssid || '').trim();
+    if (!ssid) return;
+    busy = true;
+    maskOn('正在连接「' + ssid + '」', '设备会先关闭热点再连网。手机此刻断网是正常的；连不上不会保存这次输的配置。');
+
+    fetch('/api/hotspot/connect', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ssid: ssid, password: pw || '', hidden: !!hidden})
+    }).then(function(r){ return r.json(); }).then(function(d){
+      if (d.ok) {
+        maskOn('已连上「' + ssid + '」', '设备已接入这个 WiFi，热点即将关闭。可以把手机切回原来的 WiFi 了。', '✓');
+        busy = false;
+        return;
+      }
+      // 失败：后端已经删掉这次试连的配置，并在重建热点
+      maskOff();
+      busy = false;
+      var msg = d.error || '连接失败';
+      showLast(d.result || {ssid: ssid, ok: false, msg: msg, at: new Date().toISOString()});
+      // 把密码框直接摊开，用户不用再点一次（失败的配置不会留下，
+      // 重输就是全新的一次尝试）
+      var hit = null;
+      aps.forEach(function(a){ if (a.ssid === ssid) hit = a; });
+      if (hit && !hit.open) {
+        pwFor = ssid;
+        renderAps();
+      } else if (fromSaved) {
+        alert(msg + '\n\n这条网络之前保存的密码可能不对：在「附近的 WiFi」里点它重新输一次密码，或点「忘记」删掉。');
+      }
+      setTimeout(function(){ loadState(); loadSaved(); }, 2500);
+    }).catch(function(){
+      // 请求在热点关闭时被掐断 —— 连上了，或者设备退回了原来的网络
+      maskOn('连接请求已发送', '热点正在关闭。若设备连上了目标 WiFi，热点会彻底消失；若这次没连上，热点会在十几秒后重新出现，重连上来就能重输密码。', '✓');
+      busy = false;
+    });
+  }
+
+  $('scanBtn').onclick = scan;
+  $('mBtn').onclick = function(){
+    doConnect($('mSSID').value, $('mPw').value, true);
+  };
+  $('mPw').onkeydown = function(e){
+    if (e.key === 'Enter') { doConnect($('mSSID').value, $('mPw').value, true); }
+  };
+
+  loadState();
+  loadSaved();
+  // 连上热点后自动扫一次：用户进页面就能看到列表，不用先点按钮
+  setTimeout(scan, 1200);
+  timer = setInterval(function(){ if (!busy) { loadState(); } }, 4000);
+})();
+</script>
+</body>
+</html>

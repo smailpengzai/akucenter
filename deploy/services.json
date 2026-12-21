@@ -1,0 +1,8 @@
+[
+  {"name":"xiaozhi","description":"小智语音服务"},
+  {"name":"ttyd","description":"网页终端服务"},
+  {"name":"shairport-sync","description":"AirPlay 服务"},
+  {"name":"dlna","description":"DLNA 服务"},
+  {"name":"akuweb","description":"网页控制台服务"},
+  {"name":"akuapp","description":"APP 后台服务"}
+]
