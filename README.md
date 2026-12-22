@@ -5,7 +5,7 @@
 「音乐播放器 + 网络电台 + 语音助手 + 养成系桌宠 + 配网门户 + 系统管理面板」。
 
 - 代码仓库：<https://github.com/smailpengzai/akucenter>
-- 当前版本：`M23-20261220-r60`（见 `deploy/bundle/VERSION`）
+- 当前版本：`M23-20261222-r61`（见 `deploy/bundle/VERSION`）
 - 开发/验证环境：Ubuntu 24.04（交叉编译），真机 `192.168.0.108`（ARMv7l，494MB 内存）
 
 > 本仓库只收录 **源码 + 运行时资源**（表情帧、音效 WAV、动画包、字体、配置与部署脚本），
@@ -122,13 +122,14 @@ gcc -O3 -ffast-math -mfpu=neon -mfloat-abi=hard \
 
 可用环境变量：`AUKU_OUT_RATE`（输出采样率，默认 48000）、`AUKU_RESAMPLE_Q`（重采样质量，默认 2）、
 `AUKU_BUFFER_MS`（ALSA 缓冲毫秒，默认 800）、`AUKU_SINK` / `AUKU_ALSA_DEV`（输出设备）、
-`AUKU_NO_EQ`（整条 EQ/DSP 旁路）、`AUKU_NO_DSP`（只跳过 r60 新模块）、`AUKU_NO_SPEC`、`AUKU_STAT`、`AUKU_DUMP`。
+`AUKU_NO_EQ`（整条 EQ/DSP 旁路）、`AUKU_NO_DSP`（只跳过 r60 新模块）、`AUKU_NO_SPEC`、`AUKU_STAT`、`AUKU_DUMP`；
+`AKU_BIG_CACHE_DIR`（r61 大曲磁盘缓存目录，默认 `<安装目录>/cache-big`）。
 
 ### 4. 打安装包
 
 ```bash
 python deploy/build_bundle.py
-# 产物：dist/akucenter-m23-r59-armv7l.tar.gz 及 .sha256
+# 产物：dist/akucenter-m23-r61-armv7l.tar.gz 及 .sha256
 # 脚本会自动归一化文本换行为 LF，并生成包内 SHA256SUMS
 ```
 
@@ -139,7 +140,7 @@ python deploy/build_bundle.py
 把安装包解压到设备后执行 `install.sh`（详见 `deploy/bundle/README-DEPLOY.md`）：
 
 ```bash
-tar xzf akucenter-m23-r59-armv7l.tar.gz && cd akucenter-m23-r59
+tar xzf akucenter-m23-r61-armv7l.tar.gz && cd akucenter-m23-r61
 sudo ./install.sh                 # 全新安装或覆盖升级；装完立即启动并设开机自启
 sudo ./install.sh --check         # 只做前置检查
 sudo ./install.sh --reset-data    # 升级时同时重置养成数据
@@ -165,7 +166,7 @@ sudo ./install.sh --reset-data    # 升级时同时重置养成数据
 | `eq.json` / `eq.txt` | 十段 EQ 曲线与 DSP 增强参数（`preamp/bass/bassf/width/out`）；`eq.txt` 两行热重载 |
 | `keys.json` / `arbiter.json` / `services.json` | 按键手势、资源仲裁策略、服务列表 |
 | `www/` | 可选前端覆盖目录（放 `index.html` / `music.js` 等即可热替换内嵌版本） |
-| `sources/`、`cache`（`/dev/shm/aku-cache`） | 音源与音频缓存 |
+| `sources/`、`cache-big`（`/opt/aku/akucenter/cache-big`） | 音源与大曲磁盘缓存（>80MB 母带，512MB / 2 首）；小曲仍在 `/dev/shm/aku-cache`（176MB / 10 分钟 TTL） |
 
 ---
 
@@ -191,13 +192,13 @@ sudo ./install.sh --reset-data    # 升级时同时重置养成数据
 
 1. **单核资源极省**：除秒数/进度等动态区域外整屏内容缓存为静态底图，常规帧只重画变化行（绘制 ~0.9ms、刷屏 ~0.4ms，稳态 CPU 约 2%）；Web 镜像用无压缩 BMP 并从 RGB565 影子缓冲直接拼 PNG；字体只读 `mmap`、仿宋缺字惰性加载。
 2. **输出固定 48kHz（r55）**：`sun4i-codec` 的播放与录音共用 `pll-audio`，播放 44.1k 时小智 16k 采集启动会把 PLL 切到 48k 族导致播放变快 8.84%、变调。`akuplayer` 用 `audioresample` 统一输出 48kHz（48k 输入直通透传），问题消失。
-3. **高负载不欠载（r57）**：192kHz/24bit 母带实测吃满单核，且超大文件超出 80MB 缓存上限改走流式。`akuplayer` 用 `nice -10` + 800ms ALSA 缓冲吸收调度抖动；缓存内曲目整首本地播放。
+3. **高负载不欠载 + 大曲本地渐进缓存（r57 / r61）**：192kHz/24bit 母带实测吃满单核，`akuplayer` 用 `nice -10` + 800ms ALSA 缓冲吸收调度抖动。超过 80MB 的母带单曲不再回退本地 HTTP 流式（GStreamer `queue2` 拉流线程单核占 37%、整进程约 58%）：r61 改为写根分区磁盘池（`/opt/aku/akucenter/cache-big`，预算 512MB / 最多 2 首，`AKU_BIG_CACHE_DIR` 可改），点歌后不等整首下完——`handleStream` 直接从正在写的缓存文件按 offset 读（`serveEntry`，支持 Range），下载完成写 `.done` 后自动切 `file://` 从当前位置续播，下次点歌秒命中磁盘缓存。≤80MB 的小曲仍走 `/dev/shm/aku-cache`（176MB 预算 / 10 分钟 TTL）。频谱探针的 Goertzel 递推由 double 改为 float，192k 母带整进程 CPU 再降约 6 个百分点（实测 73%→67%）；剩余主要是 192k/24bit FLAC 实时软解与 48k 重采样的保音质固有成本。
 4. **全音质取链（r58）**：取消对母带/全景声/Hi-Res 的降档封顶，按用户所选档位原样取链，只有音源本身没有该档位时才自然降级。
 5. **过期链接保档位（r59）**：队列里预解析链接约 16 分钟过期。队列项记录设备端 `resolved_at`，8 分钟内的新鲜链接才允许 Go 直连衔接；否则交回浏览器用全部自定义音源重新并发解析。播放中 seek/断链必须由 Go 重解析时，无损及以上先按原档位走高音质取链接口，并同步更新当前曲与队列项，界面档位与实际流保持一致。
 6. **切歌不抖动（r56）**：播放卡片各区块固定占位/固定高度、歌词与队列原地更新、pending 期间保持旧态淡出淡入，避免切歌瞬间的高度跳变。
 7. **DSP 增强 v2（r60）**：对标 ViPER 常用模块的轻量自研方案——处理顺序 `前置增益 → 10 段 EQ → 动态低音低架 → 立体声宽度(M/S) → 输出增益 → 软膝限幅`，全部在现有音频探针内 float32 原地完成。动态低音按峰值包络在安静段给满、大动态自动收到 35%；参数约 60ms 平滑过渡，配置走 `eq.txt` 第二行热重载。真机实测 DSP 仅占单核 4%（动态低音+宽度+前级）~9%（叠加十段 EQ），无欠载。
-8. **资源互斥（arbiter）**：电台、音乐、语音、桌宠等按策略抢占音频/网络/屏幕资源，避免同时出声或抢屏。
-9. **前端热替换**：`/opt/aku/akucenter/www` 下的同名文件优先于二进制内嵌资源，改页面无需重编。
+9. **资源互斥（arbiter）**：电台、音乐、语音、桌宠等按策略抢占音频/网络/屏幕资源，避免同时出声或抢屏。
+10. **前端热替换**：`/opt/aku/akucenter/www` 下的同名文件优先于二进制内嵌资源，改页面无需重编。
 
 更完整的逐版本迭代记录（M1 → M23，含每次真机数据）见：
 

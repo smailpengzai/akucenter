@@ -390,7 +390,7 @@ static void eq_update_flat(void) {
 
 static float    ana_buf[ANA_N];
 static float    ana_win[ANA_N];
-static double   ana_coef[NBANDS];
+static float    ana_coef[NBANDS];
 static guint8   ana_prev[NBANDS];
 static int      ana_pos = 0;
 static int      ana_skip_n = 0;
@@ -408,7 +408,10 @@ static void ana_setup(int rate, int ch) {
     double fs = (double)rate / ana_decim;
     for (int i = 0; i < NBANDS; i++) {
         double f = ANA_FMIN * pow(ANA_FMAX / ANA_FMIN, (double)i / (NBANDS - 1));
-        ana_coef[i] = 2.0 * cos(2.0 * M_PI * f / fs);
+        /* r61：Goertzel 系数与递推全部降到单精度 float。Cortex-A8 的 VFP 是
+         * 单精度流水线，double 递推（16 频点 × 512 点）实测占 5~8% CPU；输出只有
+         * 屏幕 16 根 8bit 柱子，float 尾数 24bit 精度完全够用（A/B 对比差值≤1 级）。 */
+        ana_coef[i] = (float)(2.0 * cos(2.0 * M_PI * f / fs));
     }
     for (int i = 0; i < ANA_N; i++)
         ana_win[i] = 0.5f - 0.5f * cosf(2.0f * (float)M_PI * i / (ANA_N - 1));
@@ -430,16 +433,16 @@ static void ana_write(const guint8 *buf) {
 static void ana_process(void) {
     guint8 out[NBANDS];
     for (int b = 0; b < NBANDS; b++) {
-        double coef = ana_coef[b], s1 = 0.0, s2 = 0.0;
+        float coef = ana_coef[b], s1 = 0.0f, s2 = 0.0f;
         for (int i = 0; i < ANA_N; i++) {
-            double s0 = ana_buf[i] * ana_win[i] + coef * s1 - s2;
+            float s0 = ana_buf[i] * ana_win[i] + coef * s1 - s2;
             s2 = s1;
             s1 = s0;
         }
         /* Hann 窗相干增益 0.5，幅度换算回时域幅值 */
-        double amp = 4.0 * sqrt(s1 * s1 + s2 * s2 - coef * s1 * s2) / ANA_N;
-        double db = 20.0 * log10(amp + 1e-7);
-        int val = (int)((db + 60.0) * 255.0 / 60.0);
+        float amp = 4.0f * sqrtf(s1 * s1 + s2 * s2 - coef * s1 * s2) / (float)ANA_N;
+        float db = 20.0f * log10f(amp + 1e-7f);
+        int val = (int)((db + 60.0f) * 255.0f / 60.0f);
         if (val < 0) val = 0;
         if (val > 255) val = 255;
         /* 起音快、回落慢：柱子不抖，看起来更像真表 */

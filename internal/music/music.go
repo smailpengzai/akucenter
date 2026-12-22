@@ -206,7 +206,7 @@ func New(dir, selfBase string) *Player {
 		queueSave: make(chan struct{}, 1),
 		queueDone: make(chan struct{}),
 	}
-	p.cache = newCacheManager()
+	p.cache = newCacheManager(dir)
 	p.sources = newSourceStore(dir, p.fetchC)
 	p.library = newLibrary(dir)
 	p.ui = newUIStore(dir)
@@ -438,6 +438,11 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 	if p.cmd != nil && p.cmd.Process != nil {
 		oldPID = p.cmd.Process.Pid
 	}
+	// r61：切到别的曲时，中止上一首还在后台进行的渐进缓存下载（母带 100MB+，
+	// 不掐会继续拉半小时、抢新曲的带宽）。同一首歌重播不掐，沿用同一个下载。
+	if p.cache != nil && p.stream.song.ID != "" && songCacheKey(p.stream.song) != songCacheKey(s) {
+		p.cache.abortSong(p.stream.song)
+	}
 	p.stopLocked()
 	gen := p.seq // 本次请求代次；下载期间再点歌/停止就作废，不再启动旧进程
 	if len(queue) == 0 {
@@ -474,30 +479,58 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 	// 表现为"播放时间在走却长时间没声音"。改为下载期间 buffering=true（时间冻结），
 	// 下载完成后 GStreamer 读完整文件稳定起播。下载失败/超时回退 HTTP 代理。
 	var localPath string
+	var progressive *cacheEntry // r61：大曲渐进缓存（起播后下载继续写本地文件）
 	songKey := ""
 	if isCacheable(s) && p.cache != nil {
 		entry := p.cache.prepare(s, p.cache.fetchAudio)
 		songKey = songCacheKey(s)
 		p.cache.setProtected(songKey)
-		// r26：边下边报进度。下载是同步等整首的，这里另起一个采样协程把
-		// entry 的字节数换算成百分比写进 p.cachePct，界面与屏幕就能显示
-		// 「缓存中 62%」。代次不匹配（用户又点了别的歌）立即退出，避免旧任务
-		// 把新歌的进度条盖掉。
-		stopProg := make(chan struct{})
-		go p.trackCacheProgress(entry, gen, stopProg)
-		// 大文件公网下载可能 30s+，给足 120s；超时/失败回退 HTTP 流代理。
-		err := entry.waitDone(120 * time.Second)
-		close(stopProg)
-		if err == nil {
+		if entry.complete() {
+			// 完整命中（/dev/shm 小曲或磁盘大曲池）：直接 file://，零等待。
 			localPath = entry.path
 			p.cachePct.Store(100)
 		} else {
-			// r31：回退流播时把后台下载掐掉。不掐的话它还在全速拉同一首，
-			// 跟 GStreamer 的播放流抢同一条 WiFi 出口 —— 用户听到的就是
-			// 「缓冲好了又断、一下有声音一下没有」。
-			entry.abort()
-			p.cachePct.Store(0)
-			log.Printf("[cache] 缓存未完成，回退 HTTP 代理: %s (%v)", s.Name, err)
+			// r26：边下边报进度。另起一个采样协程把 entry 的字节数换算成百分比
+			// 写进 p.cachePct，界面与屏幕就能显示「缓存中 62%」。代次不匹配
+			// （用户又点了别的歌）立即退出，避免旧任务把新歌的进度条盖掉。
+			stopProg := make(chan struct{})
+			go p.trackCacheProgress(entry, songKey, stopProg)
+			// r61：先等响应头（Content-Length）判断大小。小曲（≤80MB）照旧等整首
+			// 下完再 file:// 起播；大曲（母带 100~200MB）不等整首 —— 立即起播，
+			// handleStream 从正在写的本地缓存文件读（serveEntry），下完后
+			// watchLocalReady 自动切 file:// 续播，下次点歌直接命中磁盘缓存。
+			p.cache.waitTotal(entry, 8*time.Second)
+			total := entry.total.Load()
+			switch {
+			case entry.failed() || total <= 0:
+				close(stopProg)
+				entry.abort()
+				p.cachePct.Store(0)
+				var reason error
+				if entry.failed() {
+					reason = entry.err
+				}
+				log.Printf("[cache] 缓存未开始，回退 HTTP 代理: %s (%v)", s.Name, reason)
+			case entry.big:
+				progressive = entry
+				log.Printf("[cache] 大曲渐进缓存（%.0fMB 落本地磁盘）: %s",
+					float64(total)/1048576, s.Name)
+			default:
+				// 大文件公网下载可能 30s+，给足 120s；超时/失败回退 HTTP 流代理。
+				err := entry.waitDone(120 * time.Second)
+				close(stopProg)
+				if err == nil {
+					localPath = entry.path
+					p.cachePct.Store(100)
+				} else {
+					// r31：回退流播时把后台下载掐掉。不掐的话它还在全速拉同一首，
+					// 跟 GStreamer 的播放流抢同一条 WiFi 出口 —— 用户听到的就是
+					// 「缓冲好了又断、一下有声音一下没有」。
+					entry.abort()
+					p.cachePct.Store(0)
+					log.Printf("[cache] 缓存未完成，回退 HTTP 代理: %s (%v)", s.Name, err)
+				}
+			}
 		}
 	}
 
@@ -530,6 +563,10 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 	p.notify(st)
 	// 播放历史记在设备端：换控制端浏览器、刷新页面都不会丢。
 	p.library.AddRecent(s)
+	if progressive != nil {
+		// r61：大曲下完后自动切到本地 file:// 续播（CPU 从流式 ~58% 降到本地解码）。
+		go p.watchLocalReady(progressive, seq)
+	}
 	go p.waitCmd(seq, cmd)
 	go p.syncPlayback(seq, 0)
 	go p.watchdogStuck(seq, cmd, st.Duration) // M21-r20：播完卡死时强制切下一曲
@@ -559,9 +596,13 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 }
 
 // trackCacheProgress 采样整首缓存下载进度并写入 p.cachePct（M21-r26）。
-// 只在本次播放的代次仍然有效时写；代次变了（用户又点了别的歌 / 停止）立即退出，
-// 避免上一首的下载把新歌的进度百分比盖掉。
-func (p *Player) trackCacheProgress(e *cacheEntry, gen uint64, stop <-chan struct{}) {
+// 只在当前播放的还是这首歌时写；切歌（songKey 变了）立即退出，避免上一首的
+// 下载进度把新歌的进度条盖掉。
+// r61 修正：原来按 seq 判定，但大曲渐进缓存分支里 trackCacheProgress 在
+// launchLocked 之前启动、launchLocked 会把 seq 自增一次，导致起播后判定
+// 永远不相等、进度条一直停在 0%。改按 songKey 判定（与播放器进程代次无关，
+// 大曲起播后下载仍在后台继续，进度能正常从 0 走到 100%）。
+func (p *Player) trackCacheProgress(e *cacheEntry, songKey string, stop <-chan struct{}) {
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -569,6 +610,16 @@ func (p *Player) trackCacheProgress(e *cacheEntry, gen uint64, stop <-chan struc
 		case <-stop:
 			return
 		case <-t.C:
+			if e.complete() {
+				// r61：下载完成（渐进缓存分支不 close stopProg，这里自行退出并报 100%）
+				p.mu.Lock()
+				same := p.state.Song != nil && songCacheKey(*p.state.Song) == songKey
+				p.mu.Unlock()
+				if same {
+					p.cachePct.Store(100)
+				}
+				return
+			}
 			w, tot := e.progress()
 			if tot <= 0 || w <= 0 {
 				continue
@@ -578,13 +629,53 @@ func (p *Player) trackCacheProgress(e *cacheEntry, gen uint64, stop <-chan struc
 				pct = 99 // 100 只留给「真的下完了」，避免和完成态混淆
 			}
 			p.mu.Lock()
-			same := p.seq == gen
+			same := p.state.Song != nil && songCacheKey(*p.state.Song) == songKey
 			p.mu.Unlock()
 			if !same {
 				return
 			}
 			p.cachePct.Store(int64(pct))
 		}
+	}
+}
+
+// watchLocalReady（r61）：大曲渐进缓存的下载在后台继续写本地文件，整首落盘
+// （.done 写好、entry.complete）后，如果这次播放还在走 HTTP 流（localPath 为空），
+// 就切到本地 file:// 从当前位置续播：流式时 GStreamer souphttpsrc/queue2 在单核上
+// 占 58% CPU，file:// 只剩解码重采样。只断 1~3 秒（Seek 重启 akuplayer），
+// 之后 CPU 明显下降；下次点同一首直接命中磁盘缓存、零等待。
+func (p *Player) watchLocalReady(entry *cacheEntry, seq uint64) {
+	select {
+	case <-entry.doneCh:
+	case <-time.After(20 * time.Minute):
+		return
+	}
+	if !entry.complete() {
+		return
+	}
+	// 让 .done 与播放器缓冲稳一下再切，避免正在切歌/暂停时抢着重启
+	time.Sleep(400 * time.Millisecond)
+	p.mu.Lock()
+	if p.seq != seq || !p.state.Active || p.state.Paused || p.state.Song == nil || p.stream.localPath != "" {
+		p.mu.Unlock()
+		return
+	}
+	pos := p.elapsedLocked(time.Now())
+	dur := p.state.Duration
+	song := *p.state.Song
+	if pos < 0 {
+		pos = 0
+	}
+	if dur > 1 && pos > dur-1.5 {
+		// 快播完了，不值得再重启一次
+		p.mu.Unlock()
+		return
+	}
+	p.stream.localPath = entry.path
+	p.mu.Unlock()
+	log.Printf("[cache] 大曲已落盘，切换本地 file:// 续播: %s @%.1fs", song.Name, pos)
+	if err := p.Seek(pos); err != nil {
+		log.Printf("[cache] 切本地续播失败（保持当前流式）: %v", err)
 	}
 }
 
@@ -618,8 +709,26 @@ func (p *Player) Seek(pos float64) error {
 	prevAudio := p.state.Audio
 	// M21-r13：保留本地缓存路径，拖动进度条后仍用 file:// 播放（file:// 原生支持 seek）。
 	localPath := p.stream.localPath
+	// r61：渐进缓存下载还没结束时（大曲还在后台写盘）拖动进度条，seek 不中断
+	// 下载；持续报进度，并在下完后重新挂上「切本地续播」。本地缓存已完整时
+	// stopLocked 会把 cachePct 归零，这里恢复 100（不然进度条会空掉）。
+	var progEntry *cacheEntry
+	if localPath == "" && p.cache != nil {
+		if e := p.cache.entryFor(song); e != nil && !e.complete() {
+			progEntry = e
+		}
+	}
 
+	// r61：先记旧进程 PID，起新进程前等它彻底释放声卡（同 Play 的 r17 竞态修复；
+	// 大曲渐进缓存下完后自动切本地续播也走这里）。
+	oldPID := 0
+	if p.cmd != nil && p.cmd.Process != nil {
+		oldPID = p.cmd.Process.Pid
+	}
 	p.stopLocked()
+	if localPath != "" {
+		p.cachePct.Store(100) // r61：本地 file:// 播放说明整首已落盘，进度保持 100
+	}
 	token := strconv.FormatInt(time.Now().UnixNano(), 36)
 	p.stream = streamEntry{token: token, url: song.URL, song: song, localPath: localPath}
 	p.state = State{
@@ -633,6 +742,7 @@ func (p *Player) Seek(pos float64) error {
 	p.buffering = true
 	p.seeking = true  // r15：拖动进度条 → 界面显示「跳转中」而不是「缓存中」
 	p.primeSpectrum() // r22：重新拉流的频谱基线
+	waitAudioReleased(oldPID, 5*time.Second)
 	seq, cmd, err := p.launchLocked(token, pos)
 	if err != nil {
 		p.state = State{Status: "error", Error: err.Error(), Queue: queue, Index: index}
@@ -656,6 +766,10 @@ func (p *Player) Seek(pos float64) error {
 	go p.waitCmd(seq, cmd)
 	go p.syncPlayback(seq, pos)
 	go p.watchdogStuck(seq, cmd, st.Duration) // M21-r20
+	if progEntry != nil {
+		// r61：渐进缓存未下完时 seek 换了播放器进程，重新挂上「下完切本地续播」
+		go p.watchLocalReady(progEntry, seq)
+	}
 	return nil
 }
 
@@ -1407,6 +1521,10 @@ func (p *Player) Stop() error {
 		pid = p.cmd.Process.Pid
 	}
 	elapsed := p.state.Elapsed
+	// r61：停止时中止当前曲还没下完的渐进缓存（母带 100MB+，别在待机时偷偷继续拉）
+	if p.cache != nil && p.stream.song.ID != "" {
+		p.cache.abortSong(p.stream.song)
+	}
 	p.stopLocked()
 	st := p.snapshotLocked()
 	p.mu.Unlock()

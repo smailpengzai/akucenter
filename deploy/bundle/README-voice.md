@@ -1497,3 +1497,35 @@ q4≈45%、q8≈55%，48k 直通≈22%，故取 q2。`AUKU_OUT_RATE=44100` 可�
 - 单测：`internal/music/eq_r60_test.go`（CSV 两行 / 旧版迁移 / 范围校验 / 部分更新 / 关 EQ 保留 DSP / 重载持久化）、同步更新 `eq_r7_test.go`。
 
 **后续（Phase 2 候选，尚未实现）**：谐波激励（对标 Clarity / Spectrum Extension）、分频低音管理（小喇叭保护）、箱体校正短 FIR（对标 DDC）；每项都需先在真机做 CPU 预算与 dumped PCM 对比。
+
+## 三十三、r61：大曲母带本地渐进缓存（>80MB 落根分区磁盘池）
+
+**背景**：r31 对超过 80MB 的网易母带（100~200MB）直接放弃整首缓存，播放器只能走 `/api/music/stream` 的 HTTP 流式代理。单核 A8 上 GStreamer 的 `souphttpsrc/queue2` 拉流线程实测占单核 37%（`akuplayer` 整进程约 58%），用户反馈「akuplayer 把 CPU 打满」。r61 把大曲从 HTTP 流式改为「本地磁盘渐进缓存」：点歌立即可播，下载继续写盘，下完后自动切 `file://` 续播，下次点歌直接命中磁盘缓存。
+
+**设计**
+- 小曲池保持原样：`/dev/shm/aku-cache`，≤80MB 曲目，176MB 预算 / 最多 5 首 / TTL 10 分钟。
+- 新增大曲磁盘池：`<安装目录>/cache-big`（真机 `/opt/aku/akucenter/cache-big`，`AKU_BIG_CACHE_DIR` 可覆盖），预算 512MB / 最多 2 首 / TTL 60 分钟；新建下载前检查 `statfs` 磁盘余量，至少保留 64MB 才落大曲。
+- 渐进缓存：`prepare` 后 `waitTotal` 等响应头拿到 `Content-Length`；>80MB 不等整首下载，立即启动播放器走本地 HTTP `/api/music/stream`；`handleStream` 命中 `cacheManager.entryFor` 后由 `serveEntry` 从正在写的缓存文件按 Range/offset 读取（支持 `200`、单段 `206`、开区间/后缀 Range、越界 `416`、`HEAD`；未写入区域 25ms 轮询等待）。
+- 下载完成写 `.done`（记录真实字节数）；`watchLocalReady` 自动 `Seek(当前位置)` 切到 `file://` 续播（只断约 1 秒，且重启前等旧进程释放 ALSA）。
+- 切歌 / 停止时 `abortSong` 中止上一首未完成下载并删除半截预分配文件；`prefetchQueue` 探测到 >80MB 立即中止移出，不整首预取大曲。
+- `cleanup` 分池统计与淘汰：总文件数 ≤5，小曲池 ≤176MB，大曲池 ≤512MB 且 ≤2 首。
+- 进度与拖动修正（真机验证中发现并修复）：
+  - `trackCacheProgress` 改为按 `songKey` 判定当前曲（原按 `seq`，大曲在 `launchLocked` 之后 seq 已自增，进度条会永远停在 0%）；渐进下载期间 `cache_pct` 正常从 0 走到 100。
+  - `Seek` 后完整本地缓存保持 `cache_pct=100`；渐进下载中 seek 会重新挂上 `watchLocalReady`，下载完成后仍能自动切本地续播。
+- 频谱探针降 CPU：Goertzel 递推从 double 改为 float（8bit 输出精度足够），192k 母带整进程 CPU 从约 73% 降到约 67%（单独该项省 5~6 个百分点）。
+
+**真机验证（192.168.0.108）**
+- 目标曲《我的美丽 (Live)》母带 192kHz/24bit FLAC，174.4MB：
+  - 点歌后日志 `大曲渐进缓存（174MB 落本地磁盘）`，立即出声并持续播放；
+  - CDN 单连接约 1.5MB/s，119 秒下完后自动 `切换本地 file:// 续播 @113.9s`；
+  - 下载期间把进度拖到 60s 后，下载完成依然正确切到本地并续播；
+  - 再点同一首：0.5 秒内 `file://` 起播、`cache_pct=100`，零等待。
+- 切歌中止：《踏花红 (DJAh Remix)》103MB 渐进中（17%）切回《我的美丽》，半截 `.bin` 自动删除，只留已完成的大曲缓存。
+- 分项 CPU（同曲 192k，6 秒稳态）：完整链 73.3%（探针优化前）→ 67.5%（优化后）；关闭 EQ/DSP/频谱只剩解码+重采样 57%（fakesink 无 ALSA）；其中重采样 q2→q0 占 17 个百分点，192k/24bit FLAC 实时软解 + 48k 重采样是保音质的固有成本；本次已把网络流 / queue2 移出播放进程。
+- 设备状态：播放结束已停止、`/dev/shm` 4KB、根分区余量 1.5GB、`cache-big` 留 1 首已完成大曲。
+
+**部署**
+- `akucenter` md5 `530fe941e8edaa18bb2873928e404143`（备份 `/opt/aku/akucenter/akucenter.r61b.bak`，另有 `.r61a.bak`）。
+- `akuplayer` md5 `3307d6aaebd66a1eabae13114913dfcf`（旧版备份 `/opt/aku/akucenter/bin/akuplayer.r60.bak`）。
+- 版本：`M23-20261222-r61`；包 `akucenter-m23-r61-armv7l.tar.gz`。
+- 单测：`internal/music/cache_r61_test.go`（磁盘大曲池、无磁盘池退化 huge、serveEntry Range 与等待写入、分池清理、Range 解析）。

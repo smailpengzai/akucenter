@@ -1612,6 +1612,17 @@ func (p *Player) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "stream expired", http.StatusNotFound)
 		return
 	}
+	// r61：大曲渐进缓存 —— 当前曲正在由缓存下载线程写入本地大曲文件，直接
+	// 从缓存文件按 offset 读（serveEntry，支持 Range/等新数据），不再向上游
+	// 发起第二路请求（否则下载和播放流抢同一条带宽，正是 r31 的断音来源）。
+	// 缓存未启用/条目失败/尚未拿到总长时返回 false，走下面的上游代理。
+	if p.cache != nil {
+		if e := p.cache.entryFor(cur.song); e != nil {
+			if p.cache.serveEntry(w, r, e) {
+				return
+			}
+		}
+	}
 	// fetch 构造一次带防盗链头的上游请求。抽成闭包，便于过期后重解析重试。
 	fetch := func(raw string) (*http.Response, error) {
 		upstream, err := safeURL(raw)
