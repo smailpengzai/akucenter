@@ -1529,3 +1529,30 @@ q4≈45%、q8≈55%，48k 直通≈22%，故取 q2。`AUKU_OUT_RATE=44100` 可�
 - `akuplayer` md5 `3307d6aaebd66a1eabae13114913dfcf`（旧版备份 `/opt/aku/akucenter/bin/akuplayer.r60.bak`）。
 - 版本：`M23-20261222-r61`；包 `akucenter-m23-r61-armv7l.tar.gz`。
 - 单测：`internal/music/cache_r61_test.go`（磁盘大曲池、无磁盘池退化 huge、serveEntry Range 与等待写入、分池清理、Range 解析）。
+
+## 三十四、r62：连播不再中途停（过期链接兜底接管 + 已缓存下一首直连 + 兜底取链延时不误停）
+
+**现场**：一台设备（`39.100.76.89:28022`，`M23-20261222-r61`）播放时「放着放着就停了」。只读排查排除 OOM（`/proc/vmstat oom_kill=0`、`dmesg` 无 OOM 记录、`akucenter` 17 小时 `NRestarts=0` 内存仅 23MB），两次停止都精确发生在歌播完 20 秒：
+- `10:19:52 等待下一首超时（控制端未送链接），停止播放`（《此生不换》播完）
+- `10:32:30 等待下一首超时（控制端未送链接），停止播放`（《牵丝戏》播完）
+
+**根因（三个条件叠加）**
+1. 控制端（浏览器页面）在锁屏 / 切后台 / 远程断开时不会轮询 `auto_next` 并推送下一首链接。
+2. 队列预解析链接 8 分钟后视为过期（`queueURLFresh`），歌播完时若下一首过期，Go 不直连而置 `auto_next` 等浏览器重解析。
+3. 5 秒后设备兜底 `fallbackResolveNext` 启动，但旧条件只看 `URL == ""` —— 过期链接 URL 非空，兜底直接 `return`；20 秒后 `expireAutoNext` 到点停播。10:32 那次下一首《Siute Pinch(PHONK)》其实已完整缓存进 `cache-big`（83MB + `.done`），却仍被流程放过。
+
+**改动**
+- `needFallbackResolve(s, now)`：URL 为空、缺失 `resolved_at` 或已过期，兜底都接管；`fallbackResolveNext` 同步改用该条件，并跳过「已完整缓存」的下一首直接本地起播。
+- `cacheManager.completeEntryFor(s)`：只查已完整落盘（含 r28 文件存在与大小复核）的缓存条目不触发下载；`planExitCached` 在 `nextCached` 时直接 `DirectNext`；`Player.Play` 允许 URL 为空/过期的歌只要完整缓存命中就 `file://` 起播（`Seek` 同步允许无 URL 的本地缓存曲）；`Skip` 机身按键切歌也优先复用完整缓存。
+- 兜底取链延时不误停：`fallbackResolveNext` 解析期间置 `fallbackBusy` + 代次；`expireAutoNext` 检测到兜底进行中时每次延长 25 秒、最多 2 次（`fallbackExtendWait` / `fallbackMaxExtend` / `shouldExtendNextWait`）；兜底成功后同步 `playQueuedNext` 立即推进代次，堵住到点竞争。
+- 单测 `internal/music/next_cached_r62_test.go`：过期/空链接兜底判定、缓存下一首直连计划、超时延长判定、完整缓存条目命中与文件被删复核。
+
+**真机验证（192.168.0.108 同构机 39.100.76.89，音量未动、始终 17 档）**
+- 场景一：当前《牵丝戏》（完整缓存）播到 235s 结束，下一首《Siute Pinch(PHONK)》完整缓存但链接置为过期（`resolved_at` 1 小时前）：0 秒等待直接 `下一首已有链接，直接衔接播放` + `file://.../77b32f7e….bin` 起播，`cache_pct=100`。
+- 场景二：下一首《壁上观》母带链接过期且未缓存：播完 5 秒后日志 `控制端未送链接，内置兜底接上下一首: 壁上观`，重新取链成功并继续播放，不再 20 秒停播。
+- 设备当前缓存保留《牵丝戏》161MB 与《Siute Pinch(PHONK)》83MB 两首大曲；`/dev/shm` 空；50 首原播放队列与 index=5 已恢复，服务 idle。
+
+**部署**
+- `akucenter` md5 `9df7fbcadc1cd95bae29dd2f9c21590d`，目标设备备份 `/opt/aku/akucenter/akucenter.r61.bak`。
+- 版本：`M23-20261223-r62`；包 `akucenter-m23-r62-armv7l.tar.gz`。
+- 测试通过：`go build ./cmd/... ./internal/...`、`go vet ./internal/music/`、`go test ./internal/music/ ./internal/webserver/`。

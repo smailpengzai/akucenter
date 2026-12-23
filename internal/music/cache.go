@@ -764,6 +764,38 @@ func (cm *cacheManager) entryFor(s Song) *cacheEntry {
 	return e
 }
 
+// completeEntryFor 返回已经完整落盘的缓存条目（不触发下载）。
+// r62：队列里下一首的解析链接可能已过期，但只要整首文件还在缓存池里，
+// 就不该再去等浏览器/网络重新取链 —— 直接读本地 file:// 起播。
+func (cm *cacheManager) completeEntryFor(s Song) *cacheEntry {
+	if cm == nil {
+		return nil
+	}
+	key := songCacheKey(s)
+	cm.mu.Lock()
+	e := cm.items[key]
+	cm.mu.Unlock()
+	if e == nil || !e.complete() {
+		return nil
+	}
+	// 与 prepare 相同的 r28 复核：文件可能被外部删掉或改短，别把不存在的路径
+	// 交给播放器（表现是显示播放中但没声音）。
+	if st, err := os.Stat(e.path); err != nil || st.Size() != e.size {
+		cm.mu.Lock()
+		if cur, ok := cm.items[key]; ok && cur == e {
+			delete(cm.items, key)
+		}
+		cm.mu.Unlock()
+		return nil
+	}
+	return e
+}
+
+// nextPlayableCached 判断下一首是否已有完整缓存，可跳过取链直接本地起播。
+func (p *Player) nextPlayableCached(s Song) bool {
+	return p.cache != nil && p.cache.completeEntryFor(s) != nil
+}
+
 // serveEntry 从正在下载（或已完成）的缓存文件给 GStreamer 提供 HTTP 流，
 // 支持单段 Range（本地播放器 seek 时会带）。返回 false 表示无法服务（尚未
 // 拿到总长等），调用方走原来的上游代理。

@@ -146,37 +146,39 @@ type Player struct {
 	// Guard 由资源仲裁器注入，开播前检查喇叭是否被更高优先级功能占用。
 	Guard func() error
 
-	mu             sync.Mutex
-	skipMu         sync.Mutex // M21-r6：机身按键切歌串行，避免连按并发解析同一队列
-	reResolveMu    sync.Mutex // M21-r13：URL 过期重解析串行 + 节流
-	reResolvedAt   time.Time  // 上次重解析时刻，避免每次 Range 请求都重复解析
-	reResolveFail  int        // 连续重解析失败次数，超过上限就不再尝试
-	autoFailStreak int        // M21-r14：连续播放失败次数，达上限后停止 auto_next 避免坏队列死循环
-	forceFinished  bool       // M21-r20：看门狗判定「播完卡死」，让 waitCmd 按正常播完处理
-	state          State
-	cmd            *exec.Cmd
-	cmdLog         *bytes.Buffer // 当前播放进程的 stderr，用来识别 gst-play 的软失败
-	launchAt       time.Time     // 进程真实启动时刻，判断「刚启动就退出」不能算播完
-	seq            uint64
-	stream         streamEntry
-	started        time.Time
-	pauseAt        time.Time
-	pauseSum       time.Duration
-	basePos        float64      // 本次播放的起点秒数（seek 的目标位置）
-	buffering      bool         // 等待首次真正出声：期间 elapsed 冻结在 basePos，避免歌词领先声音
-	seeking        bool         // r15：本次 buffering 是拖动进度条引起的，只在 Seek 起、出声止
-	cachePct       atomic.Int64 // r26：当前曲缓存下载百分比 0~100（atomic 避免与渲染抢锁）
-	sources        *SourceStore
-	library        *Library
-	ui             *UIStore // M21-r4：跨控制端共享的界面状态快照
-	eq             *EQStore // M21-r7：10 段 EQ 预设 / 自定义
-	specPath       string   // M21-r7：akuplayer 写入的实时频谱文件
-	specMu         sync.Mutex
-	specSeq        uint16
-	specAt         time.Time
-	fetchC         *http.Client
-	streamC        *http.Client
-	cache          *cacheManager // M21-r13：内存盘音频缓存（file:// 播放绕开 HTTP busy-loop）
+	mu              sync.Mutex
+	skipMu          sync.Mutex // M21-r6：机身按键切歌串行，避免连按并发解析同一队列
+	reResolveMu     sync.Mutex // M21-r13：URL 过期重解析串行 + 节流
+	reResolvedAt    time.Time  // 上次重解析时刻，避免每次 Range 请求都重复解析
+	reResolveFail   int        // 连续重解析失败次数，超过上限就不再尝试
+	autoFailStreak  int        // M21-r14：连续播放失败次数，达上限后停止 auto_next 避免坏队列死循环
+	fallbackBusy    bool       // r62：内置兜底正在取链，期间延长「等下一首」超时
+	fallbackBusyGen uint64     // r62：兜底所属代次，避免旧协程清掉新一次兜底的标记
+	forceFinished   bool       // M21-r20：看门狗判定「播完卡死」，让 waitCmd 按正常播完处理
+	state           State
+	cmd             *exec.Cmd
+	cmdLog          *bytes.Buffer // 当前播放进程的 stderr，用来识别 gst-play 的软失败
+	launchAt        time.Time     // 进程真实启动时刻，判断「刚启动就退出」不能算播完
+	seq             uint64
+	stream          streamEntry
+	started         time.Time
+	pauseAt         time.Time
+	pauseSum        time.Duration
+	basePos         float64      // 本次播放的起点秒数（seek 的目标位置）
+	buffering       bool         // 等待首次真正出声：期间 elapsed 冻结在 basePos，避免歌词领先声音
+	seeking         bool         // r15：本次 buffering 是拖动进度条引起的，只在 Seek 起、出声止
+	cachePct        atomic.Int64 // r26：当前曲缓存下载百分比 0~100（atomic 避免与渲染抢锁）
+	sources         *SourceStore
+	library         *Library
+	ui              *UIStore // M21-r4：跨控制端共享的界面状态快照
+	eq              *EQStore // M21-r7：10 段 EQ 预设 / 自定义
+	specPath        string   // M21-r7：akuplayer 写入的实时频谱文件
+	specMu          sync.Mutex
+	specSeq         uint16
+	specAt          time.Time
+	fetchC          *http.Client
+	streamC         *http.Client
+	cache           *cacheManager // M21-r13：内存盘音频缓存（file:// 播放绕开 HTTP busy-loop）
 	// lyricOffset 是歌词整体平移（秒，正数=歌词提前显示）。
 	// 默认 0，只用 AKUZHI_LYRIC_OFFSET_MS / AKU_LYRIC_OFFSET_MS 现场微调：
 	// 声卡队列延迟已经由 audioclock.go 自动补偿，这一档留给「不同版本伴奏
@@ -419,11 +421,16 @@ func (p *Player) PlayOnce(s Song, queue []Song, index int) error {
 }
 
 func (p *Player) play(s Song, queue []Song, index int, once bool) error {
-	if s.URL == "" {
-		return errors.New("缺少播放链接：请先让自定义音源解析 musicUrl")
-	}
-	if !strings.HasPrefix(s.URL, "http://") && !strings.HasPrefix(s.URL, "https://") {
-		return errors.New("播放链接必须是 http/https")
+	// r62：若整首已经在本地缓存池（/dev/shm 或 cache-big），URL 为空/已过期也
+	// 可以直接 file:// 起播 —— 不再要求有网或控制端先重新解析。
+	cachedComplete := p.cache.completeEntryFor(s)
+	if cachedComplete == nil {
+		if s.URL == "" {
+			return errors.New("缺少播放链接：请先让自定义音源解析 musicUrl")
+		}
+		if !strings.HasPrefix(s.URL, "http://") && !strings.HasPrefix(s.URL, "https://") {
+			return errors.New("播放链接必须是 http/https")
+		}
 	}
 	if p.Guard != nil {
 		if err := p.Guard(); err != nil {
@@ -481,8 +488,11 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 	var localPath string
 	var progressive *cacheEntry // r61：大曲渐进缓存（起播后下载继续写本地文件）
 	songKey := ""
-	if isCacheable(s) && p.cache != nil {
-		entry := p.cache.prepare(s, p.cache.fetchAudio)
+	if p.cache != nil && (cachedComplete != nil || isCacheable(s)) {
+		entry := cachedComplete
+		if entry == nil {
+			entry = p.cache.prepare(s, p.cache.fetchAudio)
+		}
 		songKey = songCacheKey(s)
 		p.cache.setProtected(songKey)
 		if entry.complete() {
@@ -685,7 +695,7 @@ func (p *Player) watchLocalReady(entry *cacheEntry, seq uint64) {
 // 进度条与 LRC 立即从新位置继续，不需要重新解析音源。
 func (p *Player) Seek(pos float64) error {
 	p.mu.Lock()
-	if !p.state.Playing || p.state.Song == nil || p.state.Song.URL == "" {
+	if !p.state.Playing || p.state.Song == nil || (p.state.Song.URL == "" && p.stream.localPath == "") {
 		p.mu.Unlock()
 		return errors.New("当前未在播放，无法跳转进度")
 	}
@@ -1113,7 +1123,13 @@ func (p *Player) waitCmd(seq uint64, cmd *exec.Cmd) {
 	finishedNormally := !hasErr && p.state.Status == "playing" &&
 		time.Since(p.launchAt) > 1500*time.Millisecond
 	queue := p.state.Queue
-	plan, streak := planExit(p.state, finishedNormally, hasErr, p.autoFailStreak, time.Now().Unix())
+	// r62：下一首即使链接已过期，只要整首已在本地缓存池里就能直接 file:// 起播，
+	// 不必再等控制端/兜底取链（浏览器锁屏/后台时这是最容易停播的场景）。
+	nextCached := false
+	if ni := p.state.Index + 1; !p.state.SingleShot && ni >= 0 && ni < len(queue) {
+		nextCached = p.nextPlayableCached(queue[ni])
+	}
+	plan, streak := planExitCached(p.state, finishedNormally, hasErr, p.autoFailStreak, time.Now().Unix(), nextCached)
 	p.autoFailStreak = streak
 	p.state.Elapsed = 0
 	p.state.AutoNext = plan.AutoNext
@@ -1164,9 +1180,10 @@ func (p *Player) waitCmd(seq uint64, cmd *exec.Cmd) {
 	}
 	if plan.AutoNext {
 		// r24：控制端可能在后台/已关闭，光等 20 秒会变成「放着放着没声音」。
-		// 5 秒内没人送链接就用设备内置兜底自己取链接着播，20 秒还没成功才停。
-		go p.fallbackResolveNext(gen, plan.NextIdx, 5*time.Second)
-		go p.expireAutoNext(gen, 20*time.Second)
+		// 5 秒内没人送链接就用设备内置兜底自己取链接着播；r62：兜底取链期间
+		// 自动延长等待（最多两次 ×25 秒），20 秒到点还有人在解析就不掐断。
+		go p.fallbackResolveNext(gen, plan.NextIdx, fallbackResolveWait)
+		go p.expireAutoNext(gen, nextWaitTimeout)
 	}
 }
 
@@ -1202,6 +1219,12 @@ type exitPlan struct {
 //     重新解析（r59：过期链接硬播会触发 Go 兜底，旧兜底只能拿 320k，母带会被降档）；
 //   - 两个都 false：队列到底 / 连续失败达上限 → 停下。
 func planExit(st State, finishedNormally, hasErr bool, streak int, now int64) (exitPlan, int) {
+	return planExitCached(st, finishedNormally, hasErr, streak, now, false)
+}
+
+// planExitCached 是 planExit 的 r62 扩展：nextCached 表示下一首整首已在本地
+// 缓存池里（即使 URL 过期/为空也能直接 file:// 播放），此时同样直接衔接。
+func planExitCached(st State, finishedNormally, hasErr bool, streak int, now int64, nextCached bool) (exitPlan, int) {
 	nextIdx := st.Index + 1
 	hasNext := nextIdx < len(st.Queue)
 	if st.SingleShot {
@@ -1211,7 +1234,7 @@ func planExit(st State, finishedNormally, hasErr bool, streak int, now int64) (e
 		nextIdx = -1
 	}
 	autoNext, streak := autoNextDecision(finishedNormally, hasErr, hasNext, streak)
-	direct := autoNext && hasNext && queueURLFresh(st.Queue[nextIdx], now)
+	direct := autoNext && hasNext && (nextCached || queueURLFresh(st.Queue[nextIdx], now))
 	if direct {
 		autoNext = false
 	}
@@ -1255,26 +1278,64 @@ func shouldExpireNextWait(autoNext, playing, buffering bool, elapsed float64) bo
 	return autoNext || buffering
 }
 
+// r62：等下一首与控制端解析的时间预算。
+const (
+	nextWaitTimeout     = 20 * time.Second // 控制端原定等待窗口
+	fallbackResolveWait = 5 * time.Second  // 让控制端先来，之后设备兜底接管
+	fallbackExtendWait  = 25 * time.Second // 兜底正在取链时每次延长的窗口
+	fallbackMaxExtend   = 2                // 最多延长次数，兜底卡死也不会永远等
+)
+
+// shouldExtendNextWait 判断「等下一首」是否应因内置兜底正在取链而延长。
+func shouldExtendNextWait(fallbackBusy bool, extended, max int) bool {
+	return fallbackBusy && extended < max
+}
+
+// needFallbackResolve（r62）：下一首 URL 为空、缺失解析时间或已过期时，
+// 设备兜底都应接管重新取链（旧逻辑只看 URL 为空，过期链接会让兜底直接返回，
+// 20 秒后停播）。
+func needFallbackResolve(s Song, now int64) bool {
+	return strings.TrimSpace(s.URL) == "" || !queueURLFresh(s, now)
+}
+
 // expireAutoNext 防止「控制端不在线」时状态永久停在「缓存下一首」：
 // 过了给控制端的解析窗口还没人领取，就真正停下（Active 仍保留，面板不跳电台，
 // 用户点播放可以继续）。
+// r62：若设备内置兜底正在取链（母带多源解析可能要 10~20 秒），到点不掐断，
+// 每次再给 25 秒，最多延两次；兜底结束仍未成功则照旧停止。
 func (p *Player) expireAutoNext(gen uint64, wait time.Duration) {
-	time.Sleep(wait)
-	p.mu.Lock()
-	if gen != p.seq || !shouldExpireNextWait(p.state.AutoNext, p.state.Playing, p.buffering, p.state.Elapsed) {
+	deadline := time.Now().Add(wait)
+	extended := 0
+	for {
+		if d := time.Until(deadline); d > 0 {
+			time.Sleep(d)
+		}
+		p.mu.Lock()
+		if gen != p.seq || !shouldExpireNextWait(p.state.AutoNext, p.state.Playing, p.buffering, p.state.Elapsed) {
+			p.mu.Unlock()
+			return
+		}
+		busy := p.fallbackBusy && p.fallbackBusyGen == gen
+		if shouldExtendNextWait(busy, extended, fallbackMaxExtend) {
+			extended++
+			deadline = time.Now().Add(fallbackExtendWait)
+			log.Printf("[music] 内置兜底正在取链，等待下一首超时延长 %d 秒（第 %d/%d 次）",
+				int(fallbackExtendWait.Seconds()), extended, fallbackMaxExtend)
+			p.mu.Unlock()
+			continue
+		}
+		log.Printf("[music] 等待下一首超时（控制端未送链接），停止播放")
+		p.state.AutoNext = false
+		p.state.Playing = false
+		p.state.Status = "stopped"
+		p.state.Error = ""
+		p.buffering = false
+		p.seeking = false
+		st := p.snapshotLocked()
 		p.mu.Unlock()
+		p.notify(st)
 		return
 	}
-	log.Printf("[music] 等待下一首超时（控制端未送链接），停止播放")
-	p.state.AutoNext = false
-	p.state.Playing = false
-	p.state.Status = "stopped"
-	p.state.Error = ""
-	p.buffering = false
-	p.seeking = false
-	st := p.snapshotLocked()
-	p.mu.Unlock()
-	p.notify(st)
 }
 
 // fallbackResolveNext 是 r24 的「控制端缺席兜底」：当前曲播完、队列里下一首
@@ -1284,40 +1345,71 @@ func (p *Player) fallbackResolveNext(gen uint64, idx int, wait time.Duration) {
 	time.Sleep(wait)
 
 	p.mu.Lock()
+	// r62：URL 为空或已过期都要兜底接管（过期链接直接硬播会 403 再被降档）。
 	ok := gen == p.seq && p.state.Playing && idx == p.state.Index+1 &&
-		idx < len(p.state.Queue) && strings.TrimSpace(p.state.Queue[idx].URL) == ""
+		idx < len(p.state.Queue) &&
+		needFallbackResolve(p.state.Queue[idx], time.Now().Unix())
 	var next Song
+	var queue []Song
 	if ok {
 		next = p.state.Queue[idx]
+		queue = append([]Song(nil), p.state.Queue...)
 	}
 	p.mu.Unlock()
 	if !ok {
 		return // 控制端已经接手 / 用户点了别的歌 / 队列已经变了
 	}
 
+	// r62：等待期间预取可能已经把下一首整首缓存下来，链接过期也不影响本地播放，
+	// 直接 file:// 起播，省掉一次网络取链。
+	if p.nextPlayableCached(next) {
+		log.Printf("[music] 下一首已完整缓存，跳过取链直接本地续播: %s", next.Name)
+		// 同步调用：Play 开头立刻推进代次，堵住「兜底刚成功、超时正好到点」的竞争。
+		p.playQueuedNext(queue, idx)
+		return
+	}
+
+	// 标记兜底进行中：expireAutoNext 看到后会把 20 秒超时往后延，避免把即将
+	// 返回的解析结果掐掉。
+	p.mu.Lock()
+	if gen != p.seq || !p.state.Playing {
+		p.mu.Unlock()
+		return
+	}
+	p.fallbackBusy = true
+	p.fallbackBusyGen = gen
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		if p.fallbackBusyGen == gen {
+			p.fallbackBusy = false
+		}
+		p.mu.Unlock()
+	}()
+
 	res, err := p.resolveFallback(next, true)
 	if err != nil || strings.TrimSpace(res.Song.URL) == "" {
 		if err != nil {
 			log.Printf("[music] 内置兜底取链失败（%s）: %v", next.Name, err)
 		}
-		// 兜底也拿不到链：往后找队列里已经带链接的歌（控制端之前预解析过），
+		// 兜底也拿不到链：往后找队列里已经带链接或已完整缓存的歌（控制端之前预解析过），
 		// 跳过中间这几首继续放，别让整条播放链停在一首取不到链的歌上。
 		p.mu.Lock()
 		var skipTo = -1
 		var skipQueue []Song
 		if gen == p.seq && p.state.Playing {
 			skipQueue = append([]Song(nil), p.state.Queue...)
-			for j := idx + 1; j < len(skipQueue) && j <= idx+5; j++ {
-				if strings.TrimSpace(skipQueue[j].URL) != "" {
-					skipTo = j
-					break
-				}
-			}
 		}
 		p.mu.Unlock()
+		for j := idx + 1; j < len(skipQueue) && j <= idx+5; j++ {
+			if strings.TrimSpace(skipQueue[j].URL) != "" || p.nextPlayableCached(skipQueue[j]) {
+				skipTo = j
+				break
+			}
+		}
 		if skipTo > 0 {
 			log.Printf("[music] 跳过无链接曲目，直接接上: %s", skipQueue[skipTo].Name)
-			go p.playQueuedNext(skipQueue, skipTo)
+			p.playQueuedNext(skipQueue, skipTo)
 		}
 		return
 	}
@@ -1327,12 +1419,12 @@ func (p *Player) fallbackResolveNext(gen uint64, idx int, wait time.Duration) {
 		p.mu.Unlock()
 		return
 	}
-	queue := append([]Song(nil), p.state.Queue...)
+	queue = append([]Song(nil), p.state.Queue...)
 	queue[idx] = res.Song
 	p.mu.Unlock()
 
 	log.Printf("[music] 控制端未送链接，内置兜底接上下一首: %s", res.Song.Name)
-	go p.playQueuedNext(queue, idx)
+	p.playQueuedNext(queue, idx)
 }
 
 // maxAutoFailStreak 是连续播放失败仍自动切歌的上限。
@@ -1453,9 +1545,11 @@ func (p *Player) Skip(delta int) error {
 	var lastSong string
 	for _, idx := range skipAttempts(st.Index, delta, n) {
 		song := st.Queue[idx]
+		// r62：整首已在本地缓存池时不需要取链，哪怕链接过期也能直接 file:// 起播。
+		cached := p.nextPlayableCached(song)
 		// r59：过期 / 来源不明的链接不再直接硬播（会先 403 再被旧兜底降成 320k），
 		// 清掉后按原档位重新解析。
-		if !queueURLFresh(song, time.Now().Unix()) {
+		if !cached && !queueURLFresh(song, time.Now().Unix()) {
 			song.URL = ""
 			if time.Now().After(deadline) {
 				lastErr = errors.New("取链超时")
@@ -1544,6 +1638,7 @@ func (p *Player) stopLocked() {
 	}
 	p.cmd = nil
 	p.stream = streamEntry{}
+	p.fallbackBusy = false
 	p.buffering = false
 	p.seeking = false
 	p.cachePct.Store(0) // r26：会话结束，进度归零
