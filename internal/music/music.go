@@ -489,12 +489,14 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 	var progressive *cacheEntry // r61：大曲渐进缓存（起播后下载继续写本地文件）
 	songKey := ""
 	if p.cache != nil && (cachedComplete != nil || isCacheable(s)) {
+		songKey = songCacheKey(s)
+		// r63：先挂保护再 prepare —— 大曲下载要腾内存盘时不能把「正要播的这首」漏掉；
+		// 同时让并发的 prefetch 知道它已是当前曲，别中止/删除刚建的下载条目。
+		p.cache.setProtected(songKey)
 		entry := cachedComplete
 		if entry == nil {
 			entry = p.cache.prepare(s, p.cache.fetchAudio)
 		}
-		songKey = songCacheKey(s)
-		p.cache.setProtected(songKey)
 		if entry.complete() {
 			// 完整命中（/dev/shm 小曲或磁盘大曲池）：直接 file://，零等待。
 			localPath = entry.path
@@ -523,8 +525,12 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 				log.Printf("[cache] 缓存未开始，回退 HTTP 代理: %s (%v)", s.Name, reason)
 			case entry.big:
 				progressive = entry
-				log.Printf("[cache] 大曲渐进缓存（%.0fMB 落本地磁盘）: %s",
-					float64(total)/1048576, s.Name)
+				pool := "内存盘"
+				if entry.diskBig {
+					pool = "本地磁盘"
+				}
+				log.Printf("[cache] 大曲渐进缓存（%.0fMB 落%s）: %s",
+					float64(total)/1048576, pool, s.Name)
 			default:
 				// 大文件公网下载可能 30s+，给足 120s；超时/失败回退 HTTP 流代理。
 				err := entry.waitDone(120 * time.Second)
@@ -600,7 +606,30 @@ func (p *Player) play(s Song, queue []Song, index int, once bool) error {
 		if isCacheable(queue[index+1]) {
 			p.cache.setNextProtected(songCacheKey(queue[index+1]))
 		}
-		p.cache.prefetchQueue(queue, index+1)
+		if progressive != nil {
+			// r63：大曲渐进下载期间不并行预取 —— 中继带宽本来就不宽裕，预取小曲
+			// 会分走带宽，大曲更追不上实时播放（曲尾断音 / 被看门狗判卡死）。
+			// 等大曲下完或失败、且还没切歌，再开始预取后面的曲目。
+			q := append([]Song(nil), queue...)
+			pidx := index
+			pe := progressive
+			go func() {
+				select {
+				case <-pe.doneCh:
+				case <-time.After(15 * time.Minute):
+					return
+				}
+				p.mu.Lock()
+				same := p.seq == seq && p.state.Song != nil
+				p.mu.Unlock()
+				if !same {
+					return
+				}
+				p.cache.prefetchQueue(q, pidx+1)
+			}()
+		} else {
+			p.cache.prefetchQueue(queue, index+1)
+		}
 	}
 	return nil
 }
@@ -658,9 +687,30 @@ func (p *Player) watchLocalReady(entry *cacheEntry, seq uint64) {
 	select {
 	case <-entry.doneCh:
 	case <-time.After(20 * time.Minute):
+		log.Printf("[cache] 大曲渐进下载 20 分钟仍未完成，放弃等待")
 		return
 	}
 	if !entry.complete() {
+		// r63：以前这里静默返回 —— 下载中途失败（中继 502/断流）时播放器还挂在
+		// 被截断的本地流上，表现就是「歌放着但没声音」。现在记日志并从当前位置
+		// 重启一次播放器（此时 entry 已失败，handleStream 会退回上游代理）。
+		log.Printf("[cache] 大曲渐进下载失败: %v", entry.err)
+		p.mu.Lock()
+		ok := p.seq == seq && p.state.Active && p.state.Playing && p.state.Song != nil && p.stream.localPath == ""
+		var pos float64
+		if ok {
+			pos = p.elapsedLocked(time.Now())
+			if pos < 0 {
+				pos = 0
+			}
+		}
+		p.mu.Unlock()
+		if ok {
+			log.Printf("[cache] 尝试重启播放恢复声音 @%.1fs", pos)
+			if err := p.Seek(pos); err != nil {
+				log.Printf("[cache] 重启恢复失败: %v", err)
+			}
+		}
 		return
 	}
 	// 让 .done 与播放器缓冲稳一下再切，避免正在切歌/暂停时抢着重启

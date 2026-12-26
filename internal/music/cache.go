@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -65,6 +66,15 @@ const (
 	cacheBigDirName   = "cache-big"
 	cacheBigReserve   = 64 << 20 // 建大曲缓存前要求磁盘至少多留 64MB，避免写满根分区
 	cacheBigTTLSecond = 60 * 60  // 大曲下载慢，缓存保留 60 分钟（小曲仍是 10 分钟）
+
+	// r63：大曲优先放回内存盘 /dev/shm（用户要求「还是使用内存缓存的方式」）。
+	// 单曲 ≤ cacheShmBigMax 且腾出空间后能放下就写内存盘：读 0 延迟、不磨损
+	// UBIFS、也不受根分区写速影响；只有更大的（或内存盘腾不出空）才落磁盘池。
+	cacheShmBigMax       = 176 << 20 // 进内存盘的大曲上限（= 内存盘缓存总预算）
+	cacheShmBigReserve   = 16 << 20  // 写大曲前给 /dev/shm 至少留的空余
+	cacheDownloadRetries = 24        // 渐进下载断流 / 提前 EOF 的续传次数（Range）
+	// r63 真机：yy.kxwa.top 中继走 HTTP/2，约每 15~20s 就 RST_STREAM 一次
+	//（stream ID n; INTERNAL_ERROR），124MB 母带要断 6~7 次，所以给足 24 次。
 )
 
 // cacheEntry 表示一首歌的下载任务 / 缓存状态。
@@ -91,10 +101,13 @@ type cacheEntry struct {
 	// 标记后不再重试，否则预取队列会对同一首反复发起 HEAD/GET。
 	// r61：只有「没有磁盘大曲池/磁盘空间不足」时才标记 huge；正常母带走 big。
 	huge bool
-	// r61：big 表示文件存在磁盘大曲池（>cacheHugeBytes）。在 download 拿到
+	// r61/r63：big 表示大曲（>cacheHugeBytes，走渐进缓存）。在 download 拿到
 	// Content-Length 后、e.total.Store(total) 之前设置；读方以 atomic total
-	// 为同步点（total>0 时 path/big 已定型）。
+	// 为同步点（total>0 时 path/big/diskBig 已定型）。
 	big bool
+	// r63：diskBig 表示文件实际落在根分区磁盘大曲池（超出内存盘上限时才用）；
+	// 否则大曲同样存在 /dev/shm 内存盘里（big=true, diskBig=false），计入内存预算。
+	diskBig bool
 	// M22-r31：可中止的在途响应。回退 HTTP 流播时用它掐掉后台下载，
 	// 否则下载和播放流抢同一份带宽，表现为「缓冲完了又卡」。
 	bodyMu  sync.Mutex
@@ -188,6 +201,7 @@ func (e *cacheEntry) complete() bool {
 type cacheManager struct {
 	dir        string
 	bigDir     string // r61：磁盘大曲池目录（空=不可用，大曲退回流式）
+	shmBigMax  int64  // r63：测试可覆写内存大曲上限；0 用 cacheShmBigMax
 	mu         sync.Mutex
 	items      map[string]*cacheEntry
 	client     *http.Client
@@ -236,11 +250,25 @@ func newCacheManager(root string) *cacheManager {
 	if bigDir != "" {
 		log.Printf("[cache] 大曲磁盘缓存目录: %s", bigDir)
 	}
+	// r63：缓存下载专用 HTTP/1.1 客户端。真机实测 yy.kxwa.top 中继走 HTTP/2 时
+	// 每 15~20 秒就被对端 RST_STREAM（INTERNAL_ERROR），124MB 母带要断 6~7 次；
+	// 强制 HTTP/1.1 后不再出现流重置，单连接吞吐也更稳。
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          8,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+	}
 	c := &cacheManager{
 		dir:    dir,
 		bigDir: bigDir,
 		items:  make(map[string]*cacheEntry),
-		client: &http.Client{Timeout: 0}, // 整首下载不设总超时，靠 transport 的 header 超时 + context
+		client: &http.Client{Transport: tr, Timeout: 0}, // 整首下载不设总超时，靠 transport 的 header 超时
 	}
 	// r27：先把上次进程遗留的完整缓存重新登记进 items，再按上限淘汰。
 	// 以前只在 prepare 时才看目录，导致旧文件既不参与淘汰、也不参与计数，
@@ -317,7 +345,7 @@ func (cm *cacheManager) scanDir(dir string, isBig bool) {
 		}
 		e := &cacheEntry{
 			path: path, donePath: donePath, size: st.Size(), written: st.Size(),
-			big:     isBig,
+			big: isBig, diskBig: isBig,
 			readyCh: make(chan struct{}), doneCh: make(chan struct{}), failCh: make(chan struct{}),
 			lastUse: st.ModTime(),
 		}
@@ -418,63 +446,162 @@ func (cm *cacheManager) prepare(s Song, fetch func(string) (*http.Response, erro
 	return e
 }
 
-// download 执行实际下载：先探测长度，预分配文件，边下边按 offset 写入。
-func (cm *cacheManager) download(e *cacheEntry, s Song, fetch func(string) (*http.Response, error)) {
-	resp, err := fetch(s.URL)
+// reserveShm（r63）：大曲要写内存盘前先腾地方。
+// 先看 /dev/shm 现有余量够不够（total + cacheShmBigReserve）；不够就删掉
+// 所有非保护（非当前曲 / 非下一首）的缓存条目再复查一次。statfs 不可用
+// （非 Linux 测试环境）时按可用处理。
+func (cm *cacheManager) reserveShm(e *cacheEntry, total int64) bool {
+	dir := cm.dir
+	need := total + cacheShmBigReserve
+	if free := cacheDiskFreeBytes(dir); free < 0 || free >= need {
+		return true
+	}
+	cm.mu.Lock()
+	for k, other := range cm.items {
+		if other == e || cm.isProtected(k) {
+			continue
+		}
+		cm.removeLocked(k, other)
+	}
+	cm.mu.Unlock()
+	free := cacheDiskFreeBytes(dir)
+	return free < 0 || free >= need
+}
+
+// fetchRange（r63）：带 Range 的续传请求。大曲渐进下载中途被上游断开
+// （单核盒子走 yy.kxwa.top 中继常见 502/504/连接重置）时，从已写字节续传，
+// 不重新下整首；之前直接 fail 会让 handleStream 退回代理，表现就是「没声音」。
+func (cm *cacheManager) fetchRange(raw string, from int64) (*http.Response, error) {
+	u, err := safeURL(raw)
 	if err != nil {
-		e.fail(fmt.Errorf("缓存下载失败: %w", err))
-		return
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		e.fail(fmt.Errorf("缓存下载 HTTP %d", resp.StatusCode))
-		return
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
 	}
-	// M22-r31：登记在途响应，供 abort() 掐断（见 cacheEntry.abort 注释）
-	e.bodyMu.Lock()
-	if e.aborted {
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Referer", u.Scheme+"://"+u.Host+"/")
+	if from > 0 {
+		req.Header.Set("Range", "bytes="+strconv.FormatInt(from, 10)+"-")
+	}
+	return cm.client.Do(req)
+}
+
+// download 执行实际下载：先探测长度，预分配文件，边下边按 offset 写入。
+// r63：大曲优先写内存盘（/dev/shm），放不下才落磁盘大曲池；下载中途断流
+// 自动用 Range 从已写位置续传（最多 cacheDownloadRetries 次）。
+func (cm *cacheManager) download(e *cacheEntry, s Song, fetch func(string) (*http.Response, error)) {
+	attach := func(body io.ReadCloser) bool {
+		e.bodyMu.Lock()
+		defer e.bodyMu.Unlock()
+		if e.aborted {
+			_ = body.Close()
+			return false
+		}
+		e.body = body
+		return true
+	}
+	detach := func(body io.ReadCloser) {
+		e.bodyMu.Lock()
+		if e.body == body {
+			e.body = nil
+		}
 		e.bodyMu.Unlock()
+	}
+	aborted := func() bool {
+		e.bodyMu.Lock()
+		defer e.bodyMu.Unlock()
+		return e.aborted
+	}
+
+	// 1) 首次打开（含 2 次瞬时失败重试；HTTP 5xx/连接失败都算）
+	var resp *http.Response
+	var err error
+	for i := 0; i < 3; i++ {
+		resp, err = fetch(s.URL)
+		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			break
+		}
+		if resp != nil {
+			resp.Body.Close()
+			err = fmt.Errorf("缓存下载 HTTP %d", resp.StatusCode)
+		}
+		if i < 2 {
+			time.Sleep(time.Duration(i+1) * 500 * time.Millisecond)
+		}
+	}
+	if err != nil {
+		if err == nil {
+			err = errors.New("缓存下载失败")
+		}
+		e.fail(err)
+		return
+	}
+	if !attach(resp.Body) {
 		e.fail(errors.New("下载已取消"))
 		return
 	}
-	e.body = resp.Body
-	e.bodyMu.Unlock()
 
-	// 预分配文件到 Content-Length（file:// 播放需要文件有确定大小，否则 GStreamer
+	// 2) 预分配文件到 Content-Length（file:// 播放需要文件有确定大小，否则 GStreamer
 	// 会按当前文件大小提前 EOS）。无 Content-Length 的流放弃缓存。
 	total := resp.ContentLength
 	if total <= cacheReadyBytes {
+		detach(resp.Body)
+		resp.Body.Close()
 		e.fail(fmt.Errorf("音频过短或无 Content-Length (%d)", total))
 		return
 	}
-	// r61：大曲（>cacheHugeBytes，网易母带 100~200MB）写到磁盘大曲池，
-	// 点歌后不等整首下载（见 music.go 的渐进缓存分支 + handleStream 的 serveEntry）。
-	// 只有磁盘池不可用或空间不足时，才退回 r31 的「放弃缓存、走流式播放」。
+	// 3) r63：落盘池选择 —— 小曲（≤80MB）与放得进内存盘的大曲都写 /dev/shm；
+	//    大曲在内存盘放不下时才落磁盘大曲池；两者都不行才退回流式播放。
 	if total > cacheHugeBytes {
-		if cm.bigDir == "" {
-			e.huge = true
-			e.fail(fmt.Errorf("单曲 %.0fMB 超过 /dev/shm 缓存上限 %.0fMB 且无磁盘缓存池，走流式播放",
-				float64(total)/1048576, float64(cacheHugeBytes)/1048576))
-			return
+		shmLimit := cm.shmBigMax
+		if shmLimit <= 0 {
+			shmLimit = cacheShmBigMax
 		}
-		if free := cacheDiskFreeBytes(cm.bigDir); free >= 0 && free < total+cacheBigReserve {
-			e.huge = true
-			e.fail(fmt.Errorf("磁盘余量不足（剩 %.0fMB，需要 %.0fMB），走流式播放",
-				float64(free)/1048576, float64(total+cacheBigReserve)/1048576))
-			return
+		useDisk := total > shmLimit
+		if !useDisk && !cm.reserveShm(e, total) {
+			useDisk = true
 		}
-		p2 := filepath.Join(cm.bigDir, filepath.Base(e.path))
-		dp2 := p2 + doneSuffix
-		cm.mu.Lock()
-		e.path, e.donePath, e.big = p2, dp2, true
-		cm.mu.Unlock()
+		if useDisk {
+			if cm.bigDir == "" {
+				detach(resp.Body)
+				resp.Body.Close()
+				e.huge = true
+				e.fail(fmt.Errorf("单曲 %.0fMB 超过 /dev/shm 缓存上限 %.0fMB 且无磁盘缓存池，走流式播放",
+					float64(total)/1048576, float64(shmLimit)/1048576))
+				return
+			}
+			if free := cacheDiskFreeBytes(cm.bigDir); free >= 0 && free < total+cacheBigReserve {
+				detach(resp.Body)
+				resp.Body.Close()
+				e.huge = true
+				e.fail(fmt.Errorf("磁盘余量不足（剩 %.0fMB，需要 %.0fMB），走流式播放",
+					float64(free)/1048576, float64(total+cacheBigReserve)/1048576))
+				return
+			}
+			p2 := filepath.Join(cm.bigDir, filepath.Base(e.path))
+			dp2 := p2 + doneSuffix
+			cm.mu.Lock()
+			e.path, e.donePath, e.big, e.diskBig = p2, dp2, true, true
+			cm.mu.Unlock()
+		} else {
+			cm.mu.Lock()
+			e.big = true
+			cm.mu.Unlock()
+		}
 	}
 	f, err := os.OpenFile(e.path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0644)
 	if err != nil {
+		detach(resp.Body)
+		resp.Body.Close()
 		e.fail(fmt.Errorf("创建缓存文件失败: %w", err))
 		return
 	}
 	if err := f.Truncate(total); err != nil {
+		detach(resp.Body)
+		resp.Body.Close()
 		f.Close()
 		e.fail(fmt.Errorf("预分配缓存失败: %w", err))
 		return
@@ -484,37 +611,133 @@ func (cm *cacheManager) download(e *cacheEntry, s Song, fetch func(string) (*htt
 
 	buf := make([]byte, 128<<10)
 	var written int64
-	readySent := false
+	attempts := 0
+	var lastErr error
+	cur := resp.Body
 	for {
-		n, rerr := io.ReadFull(resp.Body, buf)
-		if n > 0 {
-			if _, werr := f.WriteAt(buf[:n], written); werr != nil {
+		if cur == nil {
+			// r63：断流后按已写字节 Range 续传（含 5xx / 连接失败重试）。
+			attempts++
+			if attempts > cacheDownloadRetries {
 				f.Close()
-				e.fail(fmt.Errorf("写缓存失败: %w", werr))
+				e.fail(fmt.Errorf("下载中断于 %.1f/%.1fMB，续传 %d 次仍失败: %v",
+					float64(written)/1048576, float64(total)/1048576, cacheDownloadRetries, lastErr))
 				return
 			}
-			written += int64(n)
-			e.prog.Store(written) // r26：让界面能算出百分比
-			if !readySent && written >= cacheReadyBytes {
-				readySent = true
-				e.ready()
+			log.Printf("[cache] 下载中断于 %.1f/%.1fMB，第 %d/%d 次续传: %s (%v)",
+				float64(written)/1048576, float64(total)/1048576, attempts, cacheDownloadRetries, s.Name, lastErr)
+			backoff := attempts
+			if backoff > 3 {
+				backoff = 3
 			}
+			time.Sleep(time.Duration(backoff) * 700 * time.Millisecond)
+			r2, err2 := cm.fetchRange(s.URL, written)
+			if err2 != nil {
+				lastErr = err2
+				continue
+			}
+			switch r2.StatusCode {
+			case http.StatusPartialContent:
+				if !attach(r2.Body) {
+					f.Close()
+					e.fail(errors.New("下载已取消"))
+					return
+				}
+				cur = r2.Body
+				lastErr = nil
+			case http.StatusOK:
+				// 服务端忽略 Range：清空重下
+				r2.Body.Close()
+				if err := f.Truncate(total); err != nil {
+					f.Close()
+					e.fail(fmt.Errorf("预分配缓存失败: %w", err))
+					return
+				}
+				written = 0
+				e.prog.Store(0)
+				resp0, err0 := fetch(s.URL)
+				if err0 != nil || resp0.StatusCode < 200 || resp0.StatusCode >= 300 {
+					if resp0 != nil {
+						resp0.Body.Close()
+					}
+					lastErr = fmt.Errorf("重下失败: %v", err0)
+					continue
+				}
+				if !attach(resp0.Body) {
+					f.Close()
+					e.fail(errors.New("下载已取消"))
+					return
+				}
+				cur = resp0.Body
+				lastErr = nil
+			case http.StatusRequestedRangeNotSatisfiable:
+				// Content-Length 虚高（上游声称长度大于实际）：按已写字节收尾
+				r2.Body.Close()
+				if written >= cacheReadyBytes {
+					total = written
+					goto finished
+				}
+				lastErr = fmt.Errorf("续传 HTTP 416")
+			default:
+				r2.Body.Close()
+				lastErr = fmt.Errorf("续传 HTTP %d", r2.StatusCode)
+			}
+			continue
 		}
-		if rerr != nil {
-			if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+		// 顺序读当前连接并写入文件（按 offset 写，续传不重写前面的数据）
+		eof := false
+		for {
+			n, rerr := io.ReadFull(cur, buf)
+			if n > 0 {
+				if _, werr := f.WriteAt(buf[:n], written); werr != nil {
+					detach(cur)
+					cur.Close()
+					f.Close()
+					e.fail(fmt.Errorf("写缓存失败: %w", werr))
+					return
+				}
+				written += int64(n)
+				e.prog.Store(written)
+			}
+			if rerr != nil {
+				if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+					eof = true
+				} else {
+					lastErr = rerr
+				}
 				break
 			}
+		}
+		detach(cur)
+		cur.Close()
+		cur = nil
+		if aborted() {
 			f.Close()
-			e.fail(fmt.Errorf("读音频流失败: %w", rerr))
+			e.fail(errors.New("下载已取消"))
 			return
 		}
+		if written >= total {
+			break
+		}
+		if !eof && lastErr == nil {
+			lastErr = io.ErrUnexpectedEOF
+		}
+		// 没读满 → 回到顶部走 Range 续传
 	}
-	f.Close()
+
+finished:
 	if written < cacheReadyBytes {
+		f.Close()
 		e.fail(fmt.Errorf("音频内容不足 (%d bytes)", written))
 		return
 	}
+	// 416 收尾时补齐实际大小，保证文件 Size == .done 记录
+	if written != e.size {
+		_ = f.Truncate(written)
+	}
+	f.Close()
 	e.written = written
+	e.size = written
 	e.prog.Store(written)
 	e.total.Store(written) // 上游给的 Content-Length 可能偏大，完成时以真实字节数为准
 	// r16：写完成标记（内容为真实字节数），供重启后复用校验用。
@@ -564,9 +787,10 @@ func (cm *cacheManager) cleanup() {
 			}
 			continue
 		}
-		// r61：大曲下载要几分钟，TTL 单独放宽到 60 分钟（小曲仍 10 分钟）。
+		// r61/r63：磁盘大曲池 TTL 60 分钟；内存盘条目（含内存大曲）仍 10 分钟，
+		// 别让一首 120MB+ 的大曲长期占着 /dev/shm 把内存挤爆。
 		ttl := time.Duration(cacheTTLSeconds) * time.Second
-		if e.big {
+		if e.diskBig {
 			ttl = time.Duration(cacheBigTTLSecond) * time.Second
 		}
 		if now.Sub(e.lastUse) > ttl {
@@ -597,7 +821,7 @@ func (cm *cacheManager) cleanup() {
 			continue
 		}
 		cnt++
-		if e.big {
+		if e.diskBig {
 			bigCnt++
 			bigBytes += e.written
 		} else {
@@ -621,7 +845,7 @@ func (cm *cacheManager) cleanup() {
 			continue
 		}
 		cnt--
-		if e.big {
+		if e.diskBig {
 			bigCnt--
 			bigBytes -= e.written
 		} else {
@@ -681,7 +905,18 @@ func (cm *cacheManager) prefetchQueue(queue []Song, fromIndex int) {
 			// 真轮到它时再走「渐进缓存」（Play 里不等整首）。
 			cm.waitTotal(e, 4*time.Second)
 			if !e.complete() && e.total.Load() > cacheHugeBytes {
+				// r63：探测期间用户已经点了这首歌（它成了当前播放曲），不能中止/删除，
+				// 交给 Play 的渐进缓存继续下 —— 否则刚起播几秒文件就被预取线程删掉，
+				// 播放只剩代理流，表现就是大曲「没声音」。
+				cm.mu.Lock()
+				isCur := cm.protectKey == key
+				if isCur {
+					cm.mu.Unlock()
+					time.Sleep(prefetchGap)
+					continue
+				}
 				e.abort()
+				cm.mu.Unlock()
 				select {
 				case <-e.failCh:
 				case <-time.After(2 * time.Second):

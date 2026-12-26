@@ -32,7 +32,8 @@ func TestBigCacheDiskPoolR61(t *testing.T) {
 	if err := os.MkdirAll(bigDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	cm := &cacheManager{dir: dir, bigDir: bigDir, items: make(map[string]*cacheEntry), client: &http.Client{}}
+	// r63：大曲默认优先写内存盘；这里把内存盘上限压到 cacheHugeBytes 以专门测磁盘池分支
+	cm := &cacheManager{dir: dir, bigDir: bigDir, shmBigMax: cacheHugeBytes, items: make(map[string]*cacheEntry), client: &http.Client{}}
 	s := Song{ID: "big-1", Name: "青衣", Singer: "可楼", Source: "wy", Quality: "master"}
 	total := int64(cacheHugeBytes) + 1
 	e := cm.prepare(s, func(string) (*http.Response, error) {
@@ -76,7 +77,7 @@ func TestBigCacheDiskPoolR61(t *testing.T) {
 
 // r61：没有磁盘池（bigDir 为空）时维持 r31 的旧行为：大曲放弃缓存并标 huge。
 func TestBigCacheNoDiskPoolKeepsHugeR61(t *testing.T) {
-	cm := &cacheManager{dir: t.TempDir(), items: make(map[string]*cacheEntry), client: &http.Client{}}
+	cm := &cacheManager{dir: t.TempDir(), shmBigMax: cacheHugeBytes, items: make(map[string]*cacheEntry), client: &http.Client{}}
 	s := Song{ID: "big-nodisk", Name: "Drown", Source: "wy", Quality: "master"}
 	e := cm.prepare(s, func(string) (*http.Response, error) {
 		return &http.Response{
@@ -251,7 +252,7 @@ func TestCleanupSplitPoolsR61(t *testing.T) {
 	mk := func(key string, size int64, big bool, age time.Duration) *cacheEntry {
 		p := filepath.Join(t.TempDir(), key+".bin")
 		e := &cacheEntry{
-			path: p, donePath: p + doneSuffix, written: size, big: big,
+			path: p, donePath: p + doneSuffix, written: size, big: big, diskBig: big,
 			lastUse: time.Now().Add(-age),
 			readyCh: make(chan struct{}), doneCh: make(chan struct{}), failCh: make(chan struct{}),
 		}

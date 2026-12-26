@@ -1556,3 +1556,31 @@ q4≈45%、q8≈55%，48k 直通≈22%，故取 q2。`AUKU_OUT_RATE=44100` 可�
 - `akucenter` md5 `9df7fbcadc1cd95bae29dd2f9c21590d`，目标设备备份 `/opt/aku/akucenter/akucenter.r61.bak`。
 - 版本：`M23-20261223-r62`；包 `akucenter-m23-r62-armv7l.tar.gz`。
 - 测试通过：`go build ./cmd/... ./internal/...`、`go vet ./internal/music/`、`go test ./internal/music/ ./internal/webserver/`。
+
+## 三十五、r63：大曲改回内存盘缓存 + 下载断流 Range 续传（修大曲「没声音」）
+
+**现场**：`39.100.76.89:28022`（`M23-20261223-r62`）用户反馈「还是使用内存缓存的方式吧，现在这首歌又没声音了」「还有音乐信息不显示了」。全程未动音量（功放 `Power Amplifier` 保持 V30；`Mute Switch=on` 与 `asound.state` 缺省一致）。
+
+**排查结论**
+- 不是 OOM：本次播放期间 `dmesg` 无新 OOM（12-25 11:53 有一次旧 OOM kill 了 sshd，与本次无关）；`akucenter` 进程 1 天 22 小时未重启。
+- 大曲《酒千盅 憾无穷》（kw master，130398152B / 124.4MB / 199s）走 r61 磁盘渐进缓存，15:20:05 起播后约 10MB 就中断：`stream error: stream ID 5; INTERNAL_ERROR; received from peer`——`yy.kxwa.top` 中继走 HTTP/2 时每 15~20 秒被对端 RST_STREAM 一次，原 r61 `download` 读到错误直接 `e.fail()` 并删除半截文件。
+- 条目失败被清理后 `entryFor` 返回 nil，`handleStream` 回退上游代理流；GStreamer 读不到后续数据（被截断的本地流 / 代理供不上），单核上 `akuplayer` 55% CPU、ALSA state=RUNNING，但用户听不到声音；进度按墙钟走到 199s+，208s 被看门狗判「播放卡死」切下一首。
+- 叠加竞态：`prefetchQueue` 探测到大曲（>80MB）时无条件 `abort()` + 删除条目，若用户刚点了那首（它已变成当前播放曲），刚起播几秒文件就被预取线程删掉，同样只剩空流。
+- 「音乐信息不显示了」：设备本机 `:80` / `:8080` 页面与 `/api/*` 均正常（200，217KB 首页），抓帧 `162×132` 显示曲名 / 歌词 / 正在播放 / V30 正常；但从外网访问 `39.100.76.89:28090` TCP 建连后立即 EOF（无 HTTP 响应），而 `:28022` SSH 正常 —— 是 29080→设备 的端口映射/中转问题，不是音乐服务本身。
+
+**改动**
+- 大曲改回内存优先：`download` 对 `total > cacheHugeBytes` 的文件，若 `total ≤ cacheShmBigMax(176MB)` 且 `reserveShm` 腾出空间后 `statfs` 余量够（`total + 16MB`）就留在 `/dev/shm/aku-cache`；同步淘汰非保护条目腾地方；内存盘放不下才落 `cache-big` 磁盘池。新增 `diskBig` 字段：磁盘大曲池 512MB / 最多 2 首 / 60 分钟；内存大曲计入 176MB 总预算、10 分钟 TTL（避免 120MB+ 长期占 RAM）。
+- `download` 断流续传：连接中途 EOF / 读错误时按已写字节 `Range: bytes=N-` 续传，最多 24 次（`cacheDownloadRetries`，退避 0.7s×次数 封顶 2.1s）；首次请求 3 次重试；服务端若忽略 Range 回 200 则清空重下；`416` 视为上游长度虚高，按实收字节收尾（`Truncate` 到真实大小并写 `.done`）。
+- 缓存下载专用客户端改 HTTP/1.1（`ForceAttemptHTTP2=false`、`ResponseHeaderTimeout=30s`、`DisableCompression=true`），避开中继对 HTTP/2 流的周期性重置。
+- `play()` 先 `setProtected` 再 `prepare`；`prefetchQueue` 探测到大曲时若 `protectKey == key` 不中止、不删除；大曲渐进下载期间不并发预取后面的小曲（等 `doneCh` 后再预取，切歌则放弃）。
+- `watchLocalReady`：渐进下载失败不再静默，打印 `[cache] 大曲渐进下载失败: <err>` 并按当前位置重启一次播放器兜底恢复声音。
+
+**真机验证（39.100.76.89，音量未动）**
+- 15:20:05 起播《酒千盅 憾无穷》：`大曲渐进缓存（124MB 落内存盘）`，文件落在 `/dev/shm/aku-cache/7861c261….bin`；日志连续出现 `下载中断于 9.9/27.8/47.1/66.0MB…` 的中继 `INTERNAL_ERROR`，r63 续传逐段推进；15:27:18 下载完成（124.4MB），`.done` 落盘。
+- 15:27:39 与 15:27:53 两次再点同一首：`使用本地缓存播放: 7861c261….bin`，`cache_pct=100`，秒命中内存盘。
+- 说明：该曲 124MB/199s 需 ~0.65MB/s 实时码率，而中继实测 0.38~0.46MB/s（波动）；首播时若下载追不上播放，进度到曲尾会被看门狗在 208s 切歌，首播建议等缓存完后二点（秒播）。r63 最终版已加入「大曲渐进期间暂停预取 + 缓存下载强制 HTTP/1.1」以尽量把带宽让给当前大曲。
+- 单测：`cache_r63_test.go`（大曲内存池命中、断流 Range 续传内容一致）；r31/r61/r62 测试全部通过。
+
+**部署**
+- `akucenter` 目标机备份 `/opt/aku/akucenter/akucenter.r62.bak`；`VERSION=M23-20261226-r63`；包 `akucenter-m23-r63-armv7l.tar.gz`。
+

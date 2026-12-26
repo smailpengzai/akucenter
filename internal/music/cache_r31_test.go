@@ -14,7 +14,8 @@ import (
 // 超时回落 HTTP 后后台下载还在全速跑，和播放流抢同一条出口 —— 断音的来源。
 func TestCacheHugeSkipR31(t *testing.T) {
 	dir := t.TempDir()
-	cm := &cacheManager{dir: dir, items: make(map[string]*cacheEntry), client: &http.Client{}}
+	// r63：大曲默认走内存盘缓存；这里压小内存盘上限并去掉磁盘池，验证「两边都放不下才 huge」
+	cm := &cacheManager{dir: dir, shmBigMax: cacheHugeBytes, items: make(map[string]*cacheEntry), client: &http.Client{}}
 	s := Song{ID: "huge-1", Name: "Drown", Source: "wy", Quality: "master"}
 	e := cm.prepare(s, func(string) (*http.Response, error) {
 		return &http.Response{
