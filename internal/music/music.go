@@ -154,6 +154,7 @@ type Player struct {
 	autoFailStreak  int        // M21-r14：连续播放失败次数，达上限后停止 auto_next 避免坏队列死循环
 	fallbackBusy    bool       // r62：内置兜底正在取链，期间延长「等下一首」超时
 	fallbackBusyGen uint64     // r62：兜底所属代次，避免旧协程清掉新一次兜底的标记
+	fallbackStep    int        // r64：兜底已尝试的候选曲目计数，变化即重置续期次数
 	forceFinished   bool       // M21-r20：看门狗判定「播完卡死」，让 waitCmd 按正常播完处理
 	state           State
 	cmd             *exec.Cmd
@@ -1341,6 +1342,15 @@ func shouldExtendNextWait(fallbackBusy bool, extended, max int) bool {
 	return fallbackBusy && extended < max
 }
 
+// renewedExtendState 是 r64 的续期计数规则：兜底换了下一首候选（step 变化）
+// 就清零重新计，同一首一直卡着则照旧受 max 上限约束。
+func renewedExtendState(busy bool, step, lastStep, extended int) (int, int) {
+	if busy && step != lastStep {
+		return step, 0
+	}
+	return lastStep, extended
+}
+
 // needFallbackResolve（r62）：下一首 URL 为空、缺失解析时间或已过期时，
 // 设备兜底都应接管重新取链（旧逻辑只看 URL 为空，过期链接会让兜底直接返回，
 // 20 秒后停播）。
@@ -1356,6 +1366,7 @@ func needFallbackResolve(s Song, now int64) bool {
 func (p *Player) expireAutoNext(gen uint64, wait time.Duration) {
 	deadline := time.Now().Add(wait)
 	extended := 0
+	lastStep := -1
 	for {
 		if d := time.Until(deadline); d > 0 {
 			time.Sleep(d)
@@ -1366,6 +1377,9 @@ func (p *Player) expireAutoNext(gen uint64, wait time.Duration) {
 			return
 		}
 		busy := p.fallbackBusy && p.fallbackBusyGen == gen
+		// r64：兜底开始试下一首候选曲目，说明它还在推进而不是卡死，
+		// 续期次数清零重新给（每首最多两次 ×25 秒）。
+		lastStep, extended = renewedExtendState(busy, p.fallbackStep, lastStep, extended)
 		if shouldExtendNextWait(busy, extended, fallbackMaxExtend) {
 			extended++
 			deadline = time.Now().Add(fallbackExtendWait)
@@ -1428,6 +1442,7 @@ func (p *Player) fallbackResolveNext(gen uint64, idx int, wait time.Duration) {
 	}
 	p.fallbackBusy = true
 	p.fallbackBusyGen = gen
+	p.fallbackStep = 0
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
@@ -1442,25 +1457,12 @@ func (p *Player) fallbackResolveNext(gen uint64, idx int, wait time.Duration) {
 		if err != nil {
 			log.Printf("[music] 内置兜底取链失败（%s）: %v", next.Name, err)
 		}
-		// 兜底也拿不到链：往后找队列里已经带链接或已完整缓存的歌（控制端之前预解析过），
-		// 跳过中间这几首继续放，别让整条播放链停在一首取不到链的歌上。
-		p.mu.Lock()
-		var skipTo = -1
-		var skipQueue []Song
-		if gen == p.seq && p.state.Playing {
-			skipQueue = append([]Song(nil), p.state.Queue...)
-		}
-		p.mu.Unlock()
-		for j := idx + 1; j < len(skipQueue) && j <= idx+5; j++ {
-			if strings.TrimSpace(skipQueue[j].URL) != "" || p.nextPlayableCached(skipQueue[j]) {
-				skipTo = j
-				break
-			}
-		}
-		if skipTo > 0 {
-			log.Printf("[music] 跳过无链接曲目，直接接上: %s", skipQueue[skipTo].Name)
-			p.playQueuedNext(skipQueue, skipTo)
-		}
+		// r64：兜底也拿不到链（典型：控制端浏览器不在线，队列后面都是没预解析的
+		// 网易 VIP 曲）。旧逻辑只跳到「已经带链接 / 已缓存」的歌，后面全没链接时
+		// 只能停下——现场「放着放着停掉，播放列表还有很多没放」。
+		// 现在顺着队列往后逐首兜底取链（同名同歌手同版本校验不变，不降档），
+		// 取不到的那几首跳过，接上下一首能播的。
+		p.fallbackResolveAhead(gen, idx)
 		return
 	}
 
@@ -1475,6 +1477,67 @@ func (p *Player) fallbackResolveNext(gen uint64, idx int, wait time.Duration) {
 
 	log.Printf("[music] 控制端未送链接，内置兜底接上下一首: %s", res.Song.Name)
 	p.playQueuedNext(queue, idx)
+}
+
+// fallbackResolveAhead 是 r64 的「跳过取不到链的歌继续放」：顺着队列从 from+1
+// 往后找下一首能播的歌。已经完整缓存或链接仍新鲜的直接接上（零网络开销），
+// 否则逐首走兜底取链；每首试之前都核对代次，用户中途点歌 / 切歌立刻让位。
+// 总耗时受 skipResolveBudget 限制，单首受 skipPerSongBudget 限制，不会永远卡住。
+func (p *Player) fallbackResolveAhead(gen uint64, from int) {
+	deadline := time.Now().Add(skipResolveBudget)
+	tried := 0
+	for j := from + 1; ; j++ {
+		p.mu.Lock()
+		if gen != p.seq || !p.state.Playing {
+			p.mu.Unlock()
+			return
+		}
+		if j >= len(p.state.Queue) {
+			p.mu.Unlock()
+			log.Printf("[music] 队列已到末尾，兜底往后试了 %d 首都取不到链，停止连播", tried)
+			return
+		}
+		queue := append([]Song(nil), p.state.Queue...)
+		p.mu.Unlock()
+
+		cand := queue[j]
+		if p.nextPlayableCached(cand) || queueURLFresh(cand, time.Now().Unix()) {
+			log.Printf("[music] 兜底跳过 %d 首无链接曲目，接上可播曲目: %s", j-from-1, cand.Name)
+			p.playQueuedNext(queue, j)
+			return
+		}
+		if time.Now().After(deadline) {
+			log.Printf("[music] 兜底往后取链超时（已试 %d 首），放弃连播", tried)
+			return
+		}
+		tried++
+		p.mu.Lock()
+		if gen != p.seq || !p.state.Playing {
+			p.mu.Unlock()
+			return
+		}
+		p.fallbackStep++ // 让 expireAutoNext 知道兜底在推进，重置续期计数
+		p.mu.Unlock()
+
+		res, err := p.resolveWithBudget(cand, skipPerSongBudget)
+		if err != nil || strings.TrimSpace(res.URL) == "" {
+			if err != nil {
+				log.Printf("[music] 兜底跳过无链接曲目（%s）: %v", cand.Name, err)
+			}
+			continue
+		}
+		p.mu.Lock()
+		if gen != p.seq || !p.state.Playing || j >= len(p.state.Queue) {
+			p.mu.Unlock()
+			return
+		}
+		queue = append([]Song(nil), p.state.Queue...)
+		queue[j] = res
+		p.mu.Unlock()
+		log.Printf("[music] 兜底跳过 %d 首无链接曲目，接上: %s", j-from-1, res.Name)
+		p.playQueuedNext(queue, j)
+		return
+	}
 }
 
 // maxAutoFailStreak 是连续播放失败仍自动切歌的上限。

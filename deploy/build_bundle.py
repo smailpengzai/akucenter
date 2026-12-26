@@ -1,7 +1,7 @@
 """把 deploy/bundle/ 打成可刷机重装的 tar.gz，并生成 SHA256SUMS。
 
 用法：python deploy/build_bundle.py
-产物：dist/akucenter-m23-r63-armv7l.tar.gz + 同名 .sha256
+产物：dist/akucenter-m23-r64-armv7l.tar.gz + 同名 .sha256
 注意：这台设备是 Linux，包内所有脚本必须 LF；Windows 上编辑过的文本在这里统一归一化。
 """
 import hashlib
@@ -13,8 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "deploy" / "bundle"
 DIST = ROOT / "dist"
-OUT = DIST / "akucenter-m23-r63-armv7l.tar.gz"
-TOP = "akucenter-m23-r63"
+OUT = DIST / "akucenter-m23-r64-armv7l.tar.gz"
+TOP = "akucenter-m23-r64"
 TEXT_EXT = {".sh", ".service", ".json", ".conf", ".md", ".yaml", ".txt"}
 TEXT_NAME = {"VERSION", "SHA256SUMS", ".pack"}
 
