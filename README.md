@@ -5,7 +5,7 @@
 「音乐播放器 + 网络电台 + 语音助手 + 养成系桌宠 + 配网门户 + 系统管理面板」。
 
 - 代码仓库：<https://github.com/smailpengzai/akucenter>
-- 当前版本：`M23-20261226-r64`（见 `deploy/bundle/VERSION`）
+- 当前版本：`M23-20261229-r65`（见 `deploy/bundle/VERSION`）
 - 开发/验证环境：Ubuntu 24.04（交叉编译），真机 `192.168.0.108`（ARMv7l，494MB 内存）
 
 > 本仓库只收录 **源码 + 运行时资源**（表情帧、音效 WAV、动画包、字体、配置与部署脚本），
@@ -23,6 +23,7 @@
 | 网络电台 | 电台表拉取 + 本地缓存、彩色台名跑马灯、与音乐播放器合并为统一播放控制 |
 | 小智语音 | 独立进程 `akuzhi`（`xiaozhi v1` 协议）负责麦克风采集/唤醒/对话；识别文本映射为本机动作（点歌、调音量、查磁盘等），支持 MCP 工具与 OTA 激活 |
 | 养成桌宠 | 程序化绘制的机器人伙伴（多种造型：Q 版 / 初音风 `miku` / 半写实 / 真实），60+ 表情与待机/抚摸/喂食/玩耍动作，15 种合成音效，等级与状态持久化 |
+| 复读鸭（r65） | 陪伴宝宝的离线互动页：宝宝说一句、停嘴约 0.65 秒后，小黄鸭用宝宝原声（16k 原样回放 + 自适应增益，不变调不加速）复读一遍并蹦跳、扇翅膀、飘音符；本地音频桥完成，不走云端不耗流量；替换原黑屏页，电源键在「小智」后面，Web 按钮同位置 |
 | 配网与热点 | 扫描/连接/保存 WiFi；连不上任何已保存网络时自建开放热点 `aku-XXXX` + captive portal（80 端口） |
 | 系统管理 | 服务启停与资源互斥仲裁（`arbiter`）、音量守护、物理按键手势（电源键三态轮转 + 音量键）、USB 声卡直放（UAC）、磁盘/负载/温度查看 |
 | 开机链路 | 独立开机动画播放器 `akuboot`（framebuffer 交接，避免与主进程抢屏）、开机硬件保障单元、一键安装/回滚 |
@@ -129,7 +130,7 @@ gcc -O3 -ffast-math -mfpu=neon -mfloat-abi=hard \
 
 ```bash
 python deploy/build_bundle.py
-# 产物：dist/akucenter-m23-r64-armv7l.tar.gz 及 .sha256
+# 产物：dist/akucenter-m23-r65-armv7l.tar.gz 及 .sha256
 # 脚本会自动归一化文本换行为 LF，并生成包内 SHA256SUMS
 ```
 
@@ -140,7 +141,7 @@ python deploy/build_bundle.py
 把安装包解压到设备后执行 `install.sh`（详见 `deploy/bundle/README-DEPLOY.md`）：
 
 ```bash
-tar xzf akucenter-m23-r64-armv7l.tar.gz && cd akucenter-m23-r64
+tar xzf akucenter-m23-r65-armv7l.tar.gz && cd akucenter-m23-r65
 sudo ./install.sh                 # 全新安装或覆盖升级；装完立即启动并设开机自启
 sudo ./install.sh --check         # 只做前置检查
 sudo ./install.sh --reset-data    # 升级时同时重置养成数据
@@ -202,6 +203,7 @@ sudo ./install.sh --reset-data    # 升级时同时重置养成数据
 7. **DSP 增强 v2（r60）**：对标 ViPER 常用模块的轻量自研方案——处理顺序 `前置增益 → 10 段 EQ → 动态低音低架 → 立体声宽度(M/S) → 输出增益 → 软膝限幅`，全部在现有音频探针内 float32 原地完成。动态低音按峰值包络在安静段给满、大动态自动收到 35%；参数约 60ms 平滑过渡，配置走 `eq.txt` 第二行热重载。真机实测 DSP 仅占单核 4%（动态低音+宽度+前级）~9%（叠加十段 EQ），无欠载。
 9. **资源互斥（arbiter）**：电台、音乐、语音、桌宠等按策略抢占音频/网络/屏幕资源，避免同时出声或抢屏。
 10. **前端热替换**：`/opt/aku/akucenter/www` 下的同名文件优先于二进制内嵌资源，改页面无需重编。
+11. **复读鸭替代黑屏（r65）**：黑屏页下架，Web 按钮与电源键轮转都改为「时钟 → 机器人 → 小智 → 复读鸭 → 时钟」。音频桥 `akuzhi-audio` 新增本地复读模式（控制码 8/9、状态帧 `'D'`）：16k 单声道 PCM 内存录音（≤8 秒、开口前 300ms 预录）、停嘴 650ms 收尾、按 1.0x 原声（可用 `AKU_DUCK_PITCH` 调）回放，播放端按 16k 单独打开声卡（避免 TTS 的 24k 采样率把录音放成 1.5 倍速），并按整段 RMS 补 ≤3.5 倍温和增益；复读期间与结束后 450ms 不录自己的回声。Go 侧 `voice/duck.go` 维护状态机并经 `akuzhi` 的 `/duck/start|stop|status` 暴露给 `akucenter`，进页时停音乐/电台并收尾聊天会话、400ms 轮询状态、`akuzhi` 重启后每 2 秒自动重进；`render/duck.go` 画题栏/气泡/小黄鸭动画，10fps 刷新。单测：`internal/voice/duck_test.go`、`internal/xiaozhi/xiaozhi_test.go`、`internal/voice/tools_test.go`。
 
 更完整的逐版本迭代记录（M1 → M23，含每次真机数据）见：
 

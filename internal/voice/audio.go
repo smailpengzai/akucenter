@@ -22,6 +22,9 @@ const (
 	frameStatus   = 'S'
 	// frameVoice 是 C 侧 VAD 命中「有人开口」时发来的空帧。
 	frameVoice = 'V'
+	// frameDuck 是 r65 复读鸭状态帧（payload 1 字节）：
+	// 0x40 待机等宝宝说话 / 0x41 听到宝宝在说 / 0x42 开始复读 / 0x43 复读结束。
+	frameDuck = 'D'
 	// C 侧播放状态（'S' 帧的 payload）。控制应答用 1..7，这两个刻意避开。
 	// statusAudioOn 由播放线程真正写进声卡时发出；statusAudioOff 在
 	// snd_pcm_drain/close 之后发出 —— 那才是「喇叭真的安静了」的时刻。
@@ -41,6 +44,9 @@ const (
 	// ctrlRelease 让 C 侧立刻丢掉未播的 TTS 尾巴并关掉播放设备。
 	// 声卡 playback 独占，不交出去音乐播放器会直接起播失败。
 	ctrlRelease = 7
+	// r65：复读鸭模式开关（C 侧本地录音→停顿→变调复读，不走云端）
+	ctrlDuckOn  = 8
+	ctrlDuckOff = 9
 )
 
 // Audio 是音频桥子进程的句柄。上行帧走 Frames()，下行帧走 Play()。
@@ -59,6 +65,8 @@ type Audio struct {
 	onVoice func()
 	// onPlayback 由 Client 注入：C 侧喇叭开始出声 / 已经安静时回调。
 	onPlayback func(on bool)
+	// onDuck 由 Client 注入：C 侧复读鸭状态变化时回调（0x40/0x41/0x42/0x43）。
+	onDuck func(code byte)
 }
 
 // NewAudio 在 bin 目录下找 akuzhi-audio。找不到就是不可用 ——
@@ -158,6 +166,15 @@ func (a *Audio) readLoop(done chan struct{}) {
 			a.mu.Unlock()
 			if cb != nil {
 				cb()
+			}
+			continue
+		}
+		if typ == frameDuck && n == 1 {
+			a.mu.Lock()
+			cb := a.onDuck
+			a.mu.Unlock()
+			if cb != nil {
+				cb(buf[0])
 			}
 			continue
 		}
@@ -268,6 +285,33 @@ func (a *Audio) SetOnPlayback(f func(on bool)) {
 	a.onPlayback = f
 	a.mu.Unlock()
 }
+
+// SetOnDuck 注册复读鸭状态回调（C 侧 'D' 帧）。
+func (a *Audio) SetOnDuck(f func(code byte)) {
+	a.mu.Lock()
+	a.onDuck = f
+	a.mu.Unlock()
+}
+
+// Running 报告音频桥子进程是否还活着（r65：复读鸭在没连云端时也能单独拉起它）。
+func (a *Audio) Running() bool {
+	a.mu.Lock()
+	cmd, done := a.cmd, a.done
+	a.mu.Unlock()
+	if cmd == nil || done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	default:
+		return true
+	}
+}
+
+// DuckStart / DuckStop 进入 / 退出 C 侧的复读鸭模式。
+func (a *Audio) DuckStart() error { return a.write(frameControl, []byte{ctrlDuckOn}) }
+func (a *Audio) DuckStop() error  { return a.write(frameControl, []byte{ctrlDuckOff}) }
 
 // Flush 丢掉还没播完的 TTS 帧（下一句开始时调用）。
 func (a *Audio) Flush() error { return a.write(frameControl, []byte{ctrlFlush}) }

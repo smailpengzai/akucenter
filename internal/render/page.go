@@ -164,7 +164,10 @@ type Renderer struct {
 	radio     RadioInfo
 	music     MusicInfo // M21：自研音乐播放器的歌名 / 歌词 / 进度
 	chat      ChatInfo  // r37：与小智连续对话的字幕 / 阶段
+	duck      DuckInfo  // r65：复读鸭（宝宝陪伴）状态
 	suspended bool
+	// onPage 在页面切换后回调给主程序（启动 / 停止复读鸭音频等副作用）。
+	onPage func(old, page string)
 
 	// M16：时钟页右下角的 GIF 动画（预处理帧包）。帧号刻意不进 staticKey，
 	// 它作为「动态层」画在静态底图之上，只刷新动画 + 秒数那几十行。
@@ -228,7 +231,19 @@ func (r *Renderer) Brightness() int {
 
 func (r *Renderer) SetPage(p string) {
 	r.mu.Lock()
+	old := r.page
 	r.page = p
+	cb := r.onPage
+	r.mu.Unlock()
+	if cb != nil && old != p {
+		cb(old, p)
+	}
+}
+
+// SetOnPage 注册页面切换回调（r65：进入 / 离开复读鸭页时启停音频）。
+func (r *Renderer) SetOnPage(f func(old, page string)) {
+	r.mu.Lock()
+	r.onPage = f
 	r.mu.Unlock()
 }
 
@@ -432,9 +447,6 @@ func (r *Renderer) staticKey(now time.Time, page string, p palette) string {
 	// 关掉动画得强制重建一次底图，把上一帧的残留擦干净。
 	_, animOn := r.animState()
 	tag := fmt.Sprintf("%s|%s|%d|%v|%v", page, r.Theme(), r.Brightness(), r.Seconds(), animOn)
-	if page == "blank" {
-		return "blank|" + tag
-	}
 	if page == "radio" {
 		// 已播时长与台名滚动相位都由 drawDynamic 局部刷新，不进 key，
 		// 避免每秒整屏重建。
@@ -462,6 +474,10 @@ func (r *Renderer) staticKey(now time.Time, page string, p palette) string {
 		return fmt.Sprintf("chat|%v|%s|%s|%s|%d|%d|%s|%s|%s|%d|%d|%d",
 			v.Active, v.Phase, v.You, v.Bot, v.Rounds, v.Idle/5, v.Reason, tag,
 			st.IP, st.Volume, st.Battery, tick)
+	}
+	if page == "duck" {
+		// r65：复读鸭页 10fps 动画（蹦跳 / 扇翅膀 / 音符）；状态或 tick 变了才重建。
+		return r.duckKey(now, st.Volume, st.VolumeMax, st.Battery, st.IP) + "|" + tag
 	}
 	if page == "test" {
 		// 测试页自己画了带秒的时间，必须每秒重建
@@ -507,8 +523,8 @@ func (r *Renderer) Draw(c *fb.Canvas, now time.Time) (int, int) {
 		switch page {
 		case "test":
 			r.drawTest(bc, now, p)
-		case "blank":
-			bc.Fill(rgb(0, 0, 0))
+		case "duck":
+			r.drawDuck(bc, now, p)
 		case "radio":
 			r.drawRadio(bc, now, p)
 		case "music":

@@ -135,3 +135,45 @@ func (c *Client) MCP() ([]byte, error) {
 func (c *Client) SetMCP(body []byte) ([]byte, error) {
 	return c.rawBody(http.MethodPost, "/mcp", body)
 }
+
+// DuckState 与 akuzhi 的 /duck/status 字段一一对应（r65）。
+type DuckState struct {
+	Active  bool   `json:"active"`
+	State   string `json:"state"` // listening / hearing / talking / offline
+	Count   int    `json:"count"`
+	Error   string `json:"error"`
+	Updated string `json:"updated"`
+}
+
+// duck 通用收发：复读鸭接口失败（比如音频桥打不开）时 akuzhi 可能回非 2xx，
+// 但 body 里仍带状态（active=false + error），所以先解析再判错误。
+func (c *Client) duck(method, path string) (DuckState, error) {
+	var st DuckState
+	req, err := http.NewRequest(method, c.Base+path, nil)
+	if err != nil {
+		return st, err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return st, err
+	}
+	defer resp.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 4096))
+	_ = dec.Decode(&st)
+	if resp.StatusCode >= 300 {
+		if st.Error != "" {
+			return st, errors.New(st.Error)
+		}
+		return st, errors.New("akuzhi 返回 " + resp.Status)
+	}
+	return st, nil
+}
+
+// DuckStart 进入复读鸭模式（开始本地监听宝宝说话）。
+func (c *Client) DuckStart() (DuckState, error) { return c.duck(http.MethodPost, "/duck/start") }
+
+// DuckStop 退出复读鸭模式。
+func (c *Client) DuckStop() (DuckState, error) { return c.duck(http.MethodPost, "/duck/stop") }
+
+// DuckPoll 读当前复读鸭状态（屏幕轮询用）。
+func (c *Client) DuckPoll() (DuckState, error) { return c.duck(http.MethodGet, "/duck/status") }

@@ -62,9 +62,15 @@ static OpusDecoder *dec;
 
 static int out_rate = 24000;    /* 服务端 hello 给的 TTS 采样率 */
 static int play_inited = 0;
+static unsigned play_rate = 0;  /* r65：当前打开的播放采样率（TTS=out_rate，复读鸭=16k） */
 
 static volatile int capturing = 0;
 static volatile int running = 1;
+
+/* ---- r65：复读鸭（定义见下方复读鸭小节）---- */
+static volatile int duck_active = 0;
+static volatile int duck_play_pending = 0;
+static int duck_prev_vad = 1;   /* 进入复读鸭前的 VAD 开关，退出时原样还回去 */
 
 /* ---- VAD：待机时听人声，命中就发 'V'，由 Go 自动开始一次问答 ----
  *
@@ -211,7 +217,7 @@ static frm *queue_pop_wait(int ms) {
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
 
     pthread_mutex_lock(&qmu);
-    while (running && !qhead && !release_req) {
+    while (running && !qhead && !release_req && !(duck_active && duck_play_pending)) {
         if (pthread_cond_timedwait(&qcv, &qmu, &ts) == ETIMEDOUT) break;
     }
     if (!running) { pthread_mutex_unlock(&qmu); return NULL; }
@@ -255,8 +261,18 @@ static void open_capture(void) {
 /* 播放设备按需打开：没有 TTS 的时候别白占一个 substream */
 static long long play_open_next_ms = 0;
 static int play_open_warned = 0;
-static void open_playback(void) {
-    if (play_inited) return;
+static void open_playback_at(unsigned want) {
+    if (want < 8000 || want > 48000) want = 24000;
+    if (play_inited && pcm_play && play_rate == want) return;
+    if (pcm_play) {
+        /* 采样率变了（TTS 24k ↔ 复读鸭 16k）：先放完再按新参数重开，
+         * 否则 16k 的录音会被 24k 设备放成 1.5 倍速的小鸭音。 */
+        snd_pcm_drain(pcm_play);
+        snd_pcm_close(pcm_play);
+        pcm_play = NULL;
+        play_inited = 0;
+        play_rate = 0;
+    }
     /* 音乐占着喇叭时（akuplayer 独占 hw:0,0），这里会被 play_thread
      * 每个循环调到一次 —— 之前每次失败都打一行日志，实测每秒刷几十条，
      * 把 journal 冲爆、也看不清真正的识别日志。退避 300ms，日志只在
@@ -265,6 +281,7 @@ static void open_playback(void) {
     if (now < play_open_next_ms) return;
     int rc;
     if ((rc = snd_pcm_open(&pcm_play, "hw:0,0", SND_PCM_STREAM_PLAYBACK, 0)) < 0) {
+        pcm_play = NULL;
         errno = -rc;
         play_open_next_ms = now + 300;
         if (!play_open_warned) {
@@ -280,9 +297,9 @@ static void open_playback(void) {
     snd_pcm_hw_params_set_access(pcm_play, hp, SND_PCM_ACCESS_RW_INTERLEAVED);
     snd_pcm_hw_params_set_format(pcm_play, hp, SND_PCM_FORMAT_S16_LE);
     snd_pcm_hw_params_set_channels(pcm_play, hp, 1);
-    unsigned rate = (unsigned)out_rate;
+    unsigned rate = want;
     snd_pcm_hw_params_set_rate_near(pcm_play, hp, &rate, 0);
-    snd_pcm_uframes_t per = out_rate * 60 / 1000;
+    snd_pcm_uframes_t per = rate * 60 / 1000;
     snd_pcm_hw_params_set_period_size_near(pcm_play, hp, &per, 0);
     snd_pcm_uframes_t buf = per * 4;
     snd_pcm_hw_params_set_buffer_size_near(pcm_play, hp, &buf);
@@ -295,7 +312,254 @@ static void open_playback(void) {
     }
     snd_pcm_prepare(pcm_play);
     play_inited = 1;
+    play_rate = rate;
     fprintf(stderr, "[akuzhi-audio] 播放就绪 %u Hz\n", rate);
+}
+
+static void open_playback(void) { open_playback_at((unsigned)out_rate); }
+
+/* ---- r65：复读鸭 ---------------------------------------------------------
+ * 宝宝对着设备说话 → 录下这一句；宝宝停嘴 650ms 后，把录音按小鸭音调
+ * 复读出来，同时给 Go 发状态帧 'D'，屏幕上的鸭子跟着跳舞。
+ *
+ * 状态帧 'D'（payload 1 字节）：
+ *   0x40 等待宝宝说话（待机）  0x41 听到宝宝在说（录音中）
+ *   0x42 开始复读（喇叭出声+跳舞）  0x43 复读结束
+ *
+ * 控制码（沿用 'C' 帧）：8 = 进入复读鸭模式，9 = 退出。
+ *
+ * 完全离线：不经过云端，也不走 opus 编解码，16k 单声道 PCM 录到内存。
+ * ------------------------------------------------------------------------ */
+#define DUCK_MAX_SEC     8
+#define DUCK_MAX_SAMPLES (CAP_RATE * DUCK_MAX_SEC)
+#define DUCK_PRE_FRAMES  5      /* 开口前 300ms 预录，别吃字头 */
+#define DUCK_TAIL_MS     650    /* 宝宝停嘴多久算一句说完 */
+#define DUCK_MIN_THR     420.0  /* 宝宝声音小，比小智 VAD 更灵敏 */
+#define DUCK_ECHO_MS     450    /* 复读刚结束这段时间不录，别把自己录进去 */
+
+static int16_t *duck_rec = NULL;
+static int16_t *duck_play_buf = NULL;
+static pthread_mutex_t duck_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile int duck_playing = 0;
+static int duck_play_len = 0;
+static double duck_pitch = 1.0;     /* 1 = 宝宝原声（默认）；>1 更高更像小鸭（AKU_DUCK_PITCH 可调） */
+static double duck_min_thr = DUCK_MIN_THR;
+static double duck_noise = 250.0;
+static int duck_recording = 0;
+static int duck_rec_len = 0;
+static long long duck_last_loud_ms = 0;
+static long duck_loud_off = 0;
+static int duck_loud_run = 0;
+static int duck_pre_idx = 0, duck_pre_n = 0;
+static int16_t duck_pre[DUCK_PRE_FRAMES][CAP_FRAMES];
+
+static double frame_rms(const int16_t *pcm, int n);
+
+static void duck_emit(int code) {
+    uint8_t b = (uint8_t)code;
+    emit('D', &b, 1);
+}
+
+static void duck_drop_rec(void) {
+    duck_recording = 0;
+    duck_rec_len = 0;
+    duck_loud_run = 0;
+    duck_loud_off = 0;
+    duck_last_loud_ms = 0;
+}
+
+static void duck_append(const int16_t *pcm, int n) {
+    if (!duck_rec || n <= 0) return;
+    if (duck_rec_len + n > DUCK_MAX_SAMPLES) n = DUCK_MAX_SAMPLES - duck_rec_len;
+    if (n <= 0) return;
+    memcpy(duck_rec + duck_rec_len, pcm, sizeof(int16_t) * (size_t)n);
+    duck_rec_len += n;
+}
+
+static double duck_thr_now(void) {
+    double thr = duck_noise * 2.0;
+    if (thr < duck_min_thr) thr = duck_min_thr;
+    if (thr > 6000.0) thr = 6000.0;
+    return thr;
+}
+
+static void duck_start_rec(const int16_t *first, int n) {
+    duck_drop_rec();
+    duck_recording = 1;
+    /* 先把开口前的预录补进录音（含触发前的第一帧），再补触发帧 */
+    for (int k = 0; k < duck_pre_n; k++) {
+        int idx = (duck_pre_idx - duck_pre_n + k + DUCK_PRE_FRAMES * 2) % DUCK_PRE_FRAMES;
+        duck_append(duck_pre[idx], CAP_FRAMES);
+    }
+    duck_pre_n = 0;
+    duck_pre_idx = 0;
+    duck_append(first, n);
+    duck_loud_off = duck_rec_len;
+    duck_last_loud_ms = now_ms();
+    duck_emit(0x41);
+    fprintf(stderr, "[duck] 听到宝宝说话，开始录音\n");
+}
+
+static void duck_finish_rec(void) {
+    if (!duck_rec) {
+        duck_drop_rec();
+        duck_emit(0x40);
+        return;
+    }
+    /* 尾巴按「最后一次有声」截到 +180ms，少带空白 */
+    long maxlen = duck_loud_off + CAP_RATE * 180 / 1000;
+    if (maxlen < duck_rec_len) duck_rec_len = (int)maxlen;
+    if (duck_rec_len < CAP_RATE / 5) { /* 不到 200ms 当杂音丢掉 */
+        duck_drop_rec();
+        duck_emit(0x40);
+        return;
+    }
+    int ms = duck_rec_len * 1000 / CAP_RATE;
+    pthread_mutex_lock(&duck_mu);
+    if (duck_play_buf) {
+        memcpy(duck_play_buf, duck_rec, sizeof(int16_t) * (size_t)duck_rec_len);
+        duck_play_len = duck_rec_len;
+        duck_play_pending = 1;
+    }
+    pthread_mutex_unlock(&duck_mu);
+    duck_drop_rec();
+    pthread_mutex_lock(&qmu);
+    pthread_cond_broadcast(&qcv);
+    pthread_mutex_unlock(&qmu);
+    fprintf(stderr, "[duck] 宝宝说完，准备复读 %d ms\n", ms);
+}
+
+/* 喂一帧给复读鸭：只在 duck_active 时由采集线程调用。 */
+static void duck_feed(const int16_t *pcm, int n) {
+    if (!duck_active || n <= 0) return;
+    long long now = now_ms();
+    /* 自己在复读（以及刚播完的回声尾巴）期间不录 */
+    if (duck_playing || (last_play_ms && now - last_play_ms <= DUCK_ECHO_MS)) {
+        duck_pre_n = 0;
+        duck_pre_idx = 0;
+        duck_loud_run = 0;
+        if (duck_recording) duck_drop_rec();
+        return;
+    }
+    double rms = frame_rms(pcm, n);
+    if (!duck_recording) {
+        /* 待机：自适应底噪（快降慢升），并攒 300ms 预录 */
+        if (rms < duck_noise) duck_noise += (rms - duck_noise) * 0.15;
+        else if (rms < duck_noise * 3.0) duck_noise += (rms - duck_noise) * 0.004;
+        if (duck_noise < 60.0) duck_noise = 60.0;
+        double thr = duck_thr_now();
+        if (rms > thr) {
+            if (++duck_loud_run >= 2) {
+                duck_start_rec(pcm, n);
+                return;
+            }
+        } else {
+            duck_loud_run = 0;
+        }
+        int cn = n > CAP_FRAMES ? CAP_FRAMES : n;
+        memset(duck_pre[duck_pre_idx], 0, sizeof(int16_t) * CAP_FRAMES);
+        memcpy(duck_pre[duck_pre_idx], pcm, sizeof(int16_t) * (size_t)cn);
+        duck_pre_idx = (duck_pre_idx + 1) % DUCK_PRE_FRAMES;
+        if (duck_pre_n < DUCK_PRE_FRAMES) duck_pre_n++;
+        return;
+    }
+    /* 录音中 */
+    duck_append(pcm, n);
+    if (rms > duck_thr_now()) {
+        duck_loud_off = duck_rec_len;
+        duck_last_loud_ms = now;
+    }
+    if (now - duck_last_loud_ms >= DUCK_TAIL_MS || duck_rec_len >= DUCK_MAX_SAMPLES) {
+        duck_finish_rec();
+    }
+}
+
+/* 播完一次复读（由播放线程调用，阻塞到放完或退出复读鸭模式）。 */
+static void duck_play_now(void) {
+    int len;
+    pthread_mutex_lock(&duck_mu);
+    len = duck_play_len;
+    duck_play_len = 0;
+    duck_play_pending = 0;
+    /* 先占住 playing 标志，避免采集线程在这个窗口里再把 duck_play_buf 覆盖掉 */
+    if (len > 0) duck_playing = 1;
+    pthread_mutex_unlock(&duck_mu);
+    if (len <= 0) { duck_playing = 0; return; }
+    /* 复读按录音的 16k 打开；音乐刚停时驱动可能还要几百毫秒才放手，稍等重试 */
+    for (int attempt = 0; !pcm_play && attempt < 12 && running && duck_active; attempt++) {
+        open_playback_at(CAP_RATE);
+        if (!pcm_play) usleep(100000);
+    }
+    if (!pcm_play) {
+        /* 喇叭被占着（比如音乐）：这次放弃，回到待机 */
+        duck_playing = 0;
+        duck_emit(0x43);
+        duck_emit(0x40);
+        fprintf(stderr, "[duck] 喇叭打不开，跳过这次复读\n");
+        return;
+    }
+    double step = duck_pitch;
+    if (step < 0.6 || step > 1.8) step = 1.0;
+    /* 宝宝说话距离不固定，录音电平常常只有 800~1500（满量程 32767），
+     * 原样放出去会显得又轻又闷。按整段 RMS 补一个温和的增益（最多 3.5 倍），
+     * 让复读出来的原声清楚、和宝宝刚才的音量接近，同时不削波。 */
+    double acc = 0;
+    for (int i = 0; i < len; i++) {
+        double x = (double)duck_play_buf[i];
+        acc += x * x;
+    }
+    double duck_gain = 1.0;
+    double rms = sqrt(acc / (double)len);
+    if (rms > 1.0 && rms < 3500.0) {
+        duck_gain = 3500.0 / rms;
+        if (duck_gain > 3.5) duck_gain = 3.5;
+    }
+    duck_emit(0x42);
+    if (step > 0.99 && step < 1.01)
+        fprintf(stderr, "[duck] 开始复读 %d ms（原声）\n", len * 1000 / CAP_RATE);
+    else
+        fprintf(stderr, "[duck] 开始复读 %d ms（音调 %.2fx）\n",
+                len * 1000 / CAP_RATE, step);
+    fprintf(stderr, "[duck] 复读增益 %.2fx（原声 RMS %.0f）\n", duck_gain, rms);
+    int16_t chunk[CAP_FRAMES];
+    double pos = 0.0;
+    while (running && duck_active && pos < (double)len) {
+        int cn = 0;
+        while (cn < CAP_FRAMES && pos < (double)len) {
+            int i0 = (int)pos;
+            int i1 = i0 + 1 < len ? i0 + 1 : i0;
+            double f = pos - (double)i0;
+            double v = ((double)duck_play_buf[i0] * (1.0 - f) + (double)duck_play_buf[i1] * f) * duck_gain;
+            if (v > 32767.0) v = 32767.0;
+            if (v < -32768.0) v = -32768.0;
+            chunk[cn++] = (int16_t)v;
+            pos += step;
+        }
+        if (cn <= 0) break;
+        int off = 0;
+        while (off < cn && running && duck_active) {
+            snd_pcm_sframes_t w = snd_pcm_writei(pcm_play, chunk + off, cn - off);
+            if (w < 0) {
+                if (w == -EPIPE) { snd_pcm_prepare(pcm_play); continue; }
+                if (w == -EAGAIN) { usleep(2000); continue; }
+                fprintf(stderr, "[duck] 复读写声卡失败 %ld\n", (long)w);
+                duck_active = 0; /* 写失败就不循环了，交给上层重新进入 */
+                break;
+            }
+            off += (int)w;
+        }
+        last_play_ms = now_ms();
+    }
+    duck_playing = 0;
+    last_play_ms = now_ms();
+    duck_pre_n = 0;
+    duck_pre_idx = 0;
+    duck_loud_run = 0;
+    if (duck_active) {
+        duck_emit(0x43);
+        duck_emit(0x40);
+        fprintf(stderr, "[duck] 复读结束，继续听宝宝说话\n");
+    }
 }
 
 /* ---- 采集线程：始终 readi，只有 capturing 时才编码上行 ---- */
@@ -467,6 +731,7 @@ static void *cap_thread(void *arg) {
             for (int i = 0; i < CAP_FRAMES; i++, fake_pos++)
                 pcm[i] = fake_pos < fake_n ? fake_pcm[fake_pos] : 0;
             usleep(CAP_FRAME_MS * 1000);
+            if (duck_active) { duck_feed(pcm, CAP_FRAMES); continue; }
             if (!capturing) {
                 if (fake_pos >= fake_n) { fake_pos = 0; vad_hit = 0; }   /* 循环播 */
                 prebuf_push(pcm, CAP_FRAMES);
@@ -484,6 +749,7 @@ static void *cap_thread(void *arg) {
             usleep(5000);
             continue;
         }
+        if (duck_active) { duck_feed(pcm, (int)n); continue; }
         if (!capturing) {
             /* 关麦多半是因为 TTS 正在播。这段时间的录音不能进预缓冲：
              * VAD 下一次命中时会把「开口前 600ms」补发上行，如果那 600ms
@@ -559,6 +825,7 @@ static void release_playback(void) {
     snd_pcm_close(pcm_play);
     pcm_play = NULL;
     play_inited = 0;
+    play_rate = 0;
     /* drain 会把缓冲里剩下的几百毫秒放完，这段时间喇叭还在响，但队列
      * 早就空了 —— 回声保护必须从「真正安静」这一刻起算。否则最后一句
      * 的尾音正好掉在 1.2 秒窗口之外，关麦重开时被当成用户开口。 */
@@ -576,8 +843,13 @@ static void *play_thread(void *arg) {
     /* 服务端可能给 60ms 帧（24k → 1440 samples），留到 120ms 也不越界 */
     int16_t pcm[8192];
     while (running) {
+        if (duck_active && duck_play_pending) {
+            duck_play_now();
+            continue;
+        }
         frm *f = queue_pop_wait(800);
         if (!running) break;
+        if (duck_active && duck_play_pending) { free(f); continue; } /* 被复读请求唤醒 */
         if (release_req) {
             /* Go 要开音乐了：丢干净的尾巴，把设备交出去 */
             release_req = 0;
@@ -588,6 +860,7 @@ static void *play_thread(void *arg) {
         if (!f) {
             /* 800ms 没新帧 = 这一句说完了，把声卡交还给音乐播放器。
              * 只放「已写进缓冲」的尾音，不会再占着设备。 */
+            if (duck_play_pending) continue;
             release_playback();
             continue;
         }
@@ -705,6 +978,19 @@ int main(int argc, char **argv) {
         }
         const char *dv = getenv("AKUZHI_VADDBG");
         if (dv && *dv && strcmp(dv, "0")) vaddbg = 1;
+        /* r65：复读鸭音调 / 触发门限（不设就走默认：小鸭音 1.2x、门限 420） */
+        const char *dkp = getenv("AKU_DUCK_PITCH");
+        if (dkp && *dkp) {
+            double v = atof(dkp);
+            if (v >= 0.6 && v <= 1.8) duck_pitch = v;
+            fprintf(stderr, "[duck] 复读音调 %.2fx\n", duck_pitch);
+        }
+        const char *dkm = getenv("AKU_DUCK_MIN_THR");
+        if (dkm && *dkm) {
+            double v = atof(dkm);
+            if (v >= 150.0 && v <= 3000.0) duck_min_thr = v;
+            fprintf(stderr, "[duck] 说话门限下限 rms=%.0f\n", duck_min_thr);
+        }
     }
 
     pthread_t tc, tp;
@@ -740,6 +1026,47 @@ int main(int argc, char **argv) {
             else if (c == 5) { vad_enabled = 0; vad_hit = 0; }   /* 音乐播放中关掉，免得被音乐声触发 */
             else if (c == 6) { vad_enabled = 1; vad_hit = 0; }
             else if (c == 7) { request_release(); }             /* 让出喇叭，音乐要起播 */
+            else if (c == 8) {                                  /* r65：进入复读鸭模式 */
+                if (!duck_rec || !duck_play_buf) {
+                    duck_rec = (int16_t *)malloc(sizeof(int16_t) * DUCK_MAX_SAMPLES);
+                    duck_play_buf = (int16_t *)malloc(sizeof(int16_t) * DUCK_MAX_SAMPLES);
+                }
+                if (duck_rec && duck_play_buf) {
+                    capturing = 0;
+                    duck_playing = 0;
+                    duck_play_pending = 0;
+                    duck_play_len = 0;
+                    duck_drop_rec();
+                    duck_pre_n = 0;
+                    duck_pre_idx = 0;
+                    duck_noise = 250.0;
+                    duck_prev_vad = vad_enabled;
+                    vad_enabled = 0;
+                    vad_hit = 0;
+                    duck_active = 1;
+                    queue_flush();
+                    if (duck_pitch > 0.99 && duck_pitch < 1.01)
+                        fprintf(stderr, "[duck] 进入复读鸭模式（原声复读）\n");
+                    else
+                        fprintf(stderr, "[duck] 进入复读鸭模式（音调 %.2fx）\n", duck_pitch);
+                    duck_emit(0x40);
+                } else {
+                    fprintf(stderr, "[duck] 内存不足，无法进入复读鸭模式\n");
+                }
+            }
+            else if (c == 9) {                                  /* r65：退出复读鸭模式 */
+                duck_active = 0;
+                duck_playing = 0;
+                duck_play_pending = 0;
+                duck_play_len = 0;
+                duck_drop_rec();
+                duck_pre_n = 0;
+                duck_pre_idx = 0;
+                vad_enabled = duck_prev_vad;
+                vad_hit = 0;
+                last_play_ms = now_ms();
+                fprintf(stderr, "[duck] 退出复读鸭模式\n");
+            }
             emit('S', (uint8_t[]){ (uint8_t)c }, 1);
         }
     }

@@ -171,6 +171,10 @@ type Cycle struct {
 	Voice func() error
 	// VoiceExit 在离开聊天站时调用（结束 akuzhi 的连续对话会话）。
 	VoiceExit func() error
+	// r65：复读鸭接在「小智」后面（时钟 → 机器人 → 小智 → 复读鸭 → 时钟）。
+	// 为 nil 时轮转保持原来的三态。
+	DuckEnter func() error
+	DuckExit  func() error
 }
 
 // running 先信仲裁器（查内存 map，零开销），关掉仲裁器时才退回 HTTP + /proc。
@@ -201,6 +205,8 @@ func (cy *Cycle) Station() string {
 		return "pet"
 	case "chat":
 		return "chat" // r37：小智这一站现在是「聊天页」
+	case "duck":
+		return "duck" // r65：复读鸭站
 	}
 	return "clock"
 }
@@ -208,6 +214,10 @@ func (cy *Cycle) Station() string {
 func (cy *Cycle) State() map[string]any {
 	cy.mu.Lock()
 	defer cy.mu.Unlock()
+	cycle := []string{"clock", "pet", "chat"}
+	if cy.DuckEnter != nil {
+		cycle = append(cycle, "duck")
+	}
 	return map[string]any{
 		"running":           cy.running(),
 		"station":           cy.Station(),
@@ -217,7 +227,7 @@ func (cy *Cycle) State() map[string]any {
 		"legacy_addr":       cy.XZ.Addr,
 		"last_error":        cy.LastErr,
 		"last_at":           cy.LastAt.Format("15:04:05"),
-		"power_click_cycle": []string{"clock", "pet", "chat"},
+		"power_click_cycle": cycle,
 	}
 }
 
@@ -322,13 +332,38 @@ func (cy *Cycle) Next() (string, error) {
 	cy.mu.Unlock()
 
 	if cy.Voice != nil {
-		// 时钟 → 机器人 → 聊天页 → 时钟
+		// 时钟 → 机器人 → 小智(聊天页) → 复读鸭 → 时钟（r65；未接复读鸭时三态）
 		switch page {
 		case "pet":
 			return cy.Enter()
 		case "chat":
-			// 聊页再按一次就是退出，顺带结束会话（Leave 里统一收尾）
-			return cy.Leave()
+			if cy.DuckEnter == nil {
+				// 聊页再按一次就是退出，顺带结束会话（Leave 里统一收尾）
+				return cy.Leave()
+			}
+			// r65：先收尾聊天会话（喇叭与麦克风都要让出来），再进复读鸭站
+			if _, err := cy.Leave(); err != nil {
+				return "clock", err
+			}
+			if err := cy.DuckEnter(); err != nil {
+				cy.note(err)
+				return "clock", err
+			}
+			cy.note(nil)
+			log.Printf("小智轮转: 进入复读鸭页")
+			return "duck", nil
+		case "duck":
+			if cy.DuckExit != nil {
+				if err := cy.DuckExit(); err != nil {
+					cy.note(err)
+					return "clock", err
+				}
+			} else {
+				cy.D.SetPage("clock")
+			}
+			cy.note(nil)
+			log.Printf("小智轮转: 离开复读鸭页，回到时钟")
+			return "clock", nil
 		}
 		cy.D.SetPage("pet")
 		return "pet", nil

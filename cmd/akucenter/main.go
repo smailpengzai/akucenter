@@ -333,9 +333,9 @@ func main() {
 				return // 小智这类占屏服务由仲裁器接管让屏，不强行切时钟
 			}
 		}
-		// test / blank 是用户手动选的测试页，不覆盖。
+		// test / duck 是用户手动选的页面，不覆盖。
 		p := r.Page()
-		if p != "clock" && p != "test" && p != "blank" {
+		if p != "clock" && p != "test" && p != "duck" {
 			r.SetPage("clock")
 		}
 	}
@@ -455,12 +455,127 @@ func main() {
 							log.Printf("用户离开聊天页，结束残留会话")
 							chatOn.Store(false)
 							go func() { _, _ = chatC.Stop() }()
-						} else if p == "blank" || p == "radio" || p == "test" || p == "pet" {
+						} else if p == "radio" || p == "test" || p == "pet" {
 							// 别人的切页请求：会话还在，屏幕必须回到聊天，
-							// 否则用户面对一块黑屏/无关页面，喊也没有反馈。
+							// 否则用户面对无关页面，喊也没有反馈。
+							// r65：duck 是用户主动进的复读鸭页，不拉回（切页钩子已收尾会话）。
 							log.Printf("聊天中被切到 %s 页，拉回聊天页（会话保持）", p)
 							r.SetPage("chat")
 						}
+					}
+				}
+			}
+		}()
+	}
+
+	// ---- r65：复读鸭（宝宝陪伴）----
+	// 进入 duck 页：停掉占着喇叭的音乐 / 电台，收尾聊天会话，再让 akuzhi
+	// 切到本地复读模式（宝宝说话 → 停顿 → 变调复读 + 屏幕鸭子跳舞）；
+	// 离开 duck 页立即退出复读。页面切换统一走 Renderer.SetPage，所以挂在
+	// OnPage 钩子上，Web 按钮、语音指令、电源键轮转三条入口都覆盖。
+	// 电源键顺序：时钟 → 机器人 → 小智 → 复读鸭 → 时钟（在「小智」后面）。
+	r.SetOnPage(func(old, p string) {
+		if p == "duck" {
+			userLeftChat.Store(true)
+			chatOn.Store(false)
+			go func() {
+				if chatC == nil {
+					r.SetDuck(render.DuckInfo{Err: "语音服务未启用"})
+					return
+				}
+				// 先把占用声卡的播放器停掉
+				if mp.State().Playing {
+					_ = mp.Stop()
+				}
+				if rp.Status().Playing {
+					rp.Stop()
+				}
+				_, _ = chatC.Stop()
+				if r.Page() != "duck" {
+					return
+				}
+				st, err := chatC.DuckStart()
+				if r.Page() != "duck" {
+					_, _ = chatC.DuckStop()
+					return
+				}
+				if err != nil {
+					r.SetDuck(render.DuckInfo{Active: false, State: "offline", Err: err.Error()})
+					log.Printf("[duck] 启动失败: %v", err)
+					return
+				}
+				r.SetDuck(render.DuckInfo{Active: st.Active, State: st.State, Count: st.Count, Err: st.Error})
+				log.Printf("[duck] 进入复读鸭页（本地复读，不占云端流量）")
+			}()
+		} else if old == "duck" {
+			if chatC != nil {
+				go func() {
+					_, _ = chatC.DuckStop()
+					if r.Page() != "duck" {
+						r.SetDuck(render.DuckInfo{})
+					}
+				}()
+			} else {
+				r.SetDuck(render.DuckInfo{})
+			}
+			log.Printf("[duck] 离开复读鸭页")
+		}
+	})
+	if chatC != nil {
+		// 电源键轮转接入复读鸭站（接在小智后面）
+		xzCycle.DuckEnter = func() error { r.SetPage("duck"); return nil }
+		xzCycle.DuckExit = func() error { r.SetPage("clock"); return nil }
+		// 复读鸭页状态轮询：400ms 一次，只在停留在 duck 页时发请求。
+		go func() {
+			fails := 0
+			last := ""
+			var lastTry time.Time
+			for {
+				time.Sleep(400 * time.Millisecond)
+				if r.Page() != "duck" {
+					fails = 0
+					last = ""
+					continue
+				}
+				st, err := chatC.DuckPoll()
+				if err != nil {
+					if fails++; fails >= 3 {
+						cur := r.Duck()
+						if cur.Active || cur.State != "offline" {
+							r.SetDuck(render.DuckInfo{Active: false, State: "offline", Count: cur.Count, Err: "语音服务未就绪"})
+						}
+					}
+					continue
+				}
+				fails = 0
+				if r.Page() != "duck" {
+					continue
+				}
+				// 自愈：akuzhi 重启 / 刚切到复读鸭页时可能还没进入复读模式，
+				// 屏幕还停在 duck 页就每 2 秒主动拉一次（不会重复打断已开启的）。
+				if !st.Active && st.Error == "" && time.Since(lastTry) > 2*time.Second {
+					lastTry = time.Now()
+					if ns, e := chatC.DuckStart(); e == nil {
+						st = ns
+					}
+				}
+				next := render.DuckInfo{Active: st.Active, State: st.State, Count: st.Count, Err: st.Error}
+				if next.Active && next.State == "" {
+					next.State = "listening"
+				}
+				r.SetDuck(next)
+				key := fmt.Sprintf("%v|%s|%d|%s", next.Active, next.State, next.Count, next.Err)
+				if key != last {
+					last = key
+					switch {
+					case !next.Active && next.Err != "":
+						log.Printf("[duck] 状态: 未连接（%s）", next.Err)
+					case next.State == "talking":
+						log.Printf("[duck] 宝宝说完 → 开始复读 + 鸭子跳舞（第 %d 次）", next.Count)
+					case next.State == "hearing":
+						log.Printf("[duck] 听到宝宝说话，正在录音")
+					case next.State == "listening":
+						log.Printf("[duck] 待机，等宝宝说话")
 					}
 				}
 			}
@@ -666,6 +781,9 @@ func main() {
 				d = 100 * time.Millisecond
 			case r.Page() == "music" && mp.State().Playing:
 				// M21：歌名流光 10fps + LRC 当前行，只刷 44~116 行。
+				d = 100 * time.Millisecond
+			case r.Page() == "duck" && r.Duck().Active:
+				// r65：复读鸭 10fps 动画（蹦跳 / 扇翅膀 / 音符 / 气泡）。
 				d = 100 * time.Millisecond
 			}
 			// 等待切成几段，段间检查 /dev/fb0 有没有被别的进程改过。

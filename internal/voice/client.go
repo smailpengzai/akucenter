@@ -120,6 +120,14 @@ type Client struct {
 	// M23-r50：官方 OTA 下发的设备绑定验证码与连接凭证。
 	act *ActivationManager
 
+	// r65：复读鸭（本地录音复读，不走云端）。duckState 由音频桥 'D' 帧更新：
+	// listening（等宝宝说话）/ hearing（宝宝正在说）/ talking（鸭子复读+跳舞）。
+	duck      bool
+	duckState string
+	duckCount int
+	duckErr   string
+	duckAt    time.Time
+
 	OnState func(State)
 }
 
@@ -178,6 +186,7 @@ func New(cfg Config) (*Client, error) {
 		}
 	}
 	audio.SetOnVoice(c.onVoice)
+	audio.SetOnDuck(c.onDuckFrame)
 	return c, nil
 }
 
@@ -258,7 +267,14 @@ func (c *Client) Run(ctx context.Context) {
 		}
 		backoff = time.Second
 		c.readLoop(ctx)
-		c.audio.Stop()
+		// r65：复读鸭是纯本地功能，云端每 60 秒强制重连时不能把音频桥重启，
+		// 否则宝宝正说着话/鸭子正复读就被打断一下。
+		c.mu.Lock()
+		duckOn := c.duck
+		c.mu.Unlock()
+		if !duckOn {
+			c.audio.Stop()
+		}
 		c.setState(func(s *State) { s.Connected = false })
 		select {
 		case <-ctx.Done():
@@ -369,14 +385,24 @@ func (c *Client) connect(ctx context.Context) error {
 	c.lastA = time.Time{}
 	c.mu.Unlock()
 
-	if err := c.audio.Start(rate, c.cfg.Bandwidth); err != nil {
-		conn.Close()
-		return err
-	}
-	if !c.cfg.AutoWake {
-		/* 默认不开自动唤醒：C 侧 VAD 是默认开的，这里连上就关掉，
-		 * 只保留电源键（POST /ask）触发。 */
-		_ = c.audio.SetVAD(false)
+	// r65：复读鸭模式还开着且音频桥还活着时，云端重连不重启动音频桥，
+	// 免得打断宝宝正在听/复读的那一句；桥真的挂了才按新采样率拉起并重新进入复读。
+	c.mu.Lock()
+	duck := c.duck
+	c.mu.Unlock()
+	if !(duck && c.audio.Running()) {
+		if err := c.audio.Start(rate, c.cfg.Bandwidth); err != nil {
+			conn.Close()
+			return err
+		}
+		if !c.cfg.AutoWake {
+			/* 默认不开自动唤醒：C 侧 VAD 是默认开的，这里连上就关掉，
+			 * 只保留电源键（POST /ask）触发。 */
+			_ = c.audio.SetVAD(false)
+		}
+		if duck {
+			_ = c.audio.DuckStart()
+		}
 	}
 	c.setState(func(s *State) {
 		s.Connected = true
@@ -777,7 +803,7 @@ func descriptors() []Descriptor {
 		{
 			Name: "Screen", Description: "屏幕显示内容",
 			Methods: map[string]Method{
-				"SetPage": {Description: "切换页面：clock 时钟 / radio 电台 / pet 宠物 / music 音乐 / blank 黑屏",
+				"SetPage": {Description: "切换页面：clock 时钟 / radio 电台 / pet 宠物 / music 音乐 / duck 复读鸭",
 					Parameters: map[string]Parameter{"page": strp("页面名")}},
 			},
 		},
@@ -859,7 +885,10 @@ func (c *Client) watchVAD(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		want := c.cfg.AutoWake && !c.api.MusicStatus().Playing
+		c.mu.Lock()
+	duckOn := c.duck
+	c.mu.Unlock()
+	want := c.cfg.AutoWake && !duckOn && !c.api.MusicStatus().Playing
 		if want == on {
 			continue
 		}

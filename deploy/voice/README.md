@@ -1611,3 +1611,33 @@ q4≈45%、q8≈55%，48k 直通≈22%，故取 q2。`AUKU_OUT_RATE=44100` 可�
 - 目标机备份 `/opt/aku/akucenter/akucenter.r63.bak`；`VERSION=M23-20261226-r64`；包 `akucenter-m23-r64-armv7l.tar.gz`。
 - 真机实测（音量未动）：队列下标 7~36 的 30 首里，设备兜底可直接取到母带链的有 26 首（《飄洋過海來看你》《趁早》《十年》…），仅 4 首 VIP 失败 —— 《小小的太陽》《離別的秋天》《黄玫瑰》《再度重相逢》，正是 r64 要自动跳过的曲目。
 - 部署后从第 12 首《飄洋過海來看你》恢复播放：命中本地缓存 `b07d00f2e8f975674db0b59b6870f830.bin`（`cache_pct=100`），歌词 63 行上屏；`akucenter` md5 `ce66cec3f57de7ea7c13d532beaedf4b`，`VERSION=M23-20261226-r64`，备份 `akucenter.r63.bak`。
+
+
+## 三十七、r65：复读鸭替换黑屏（宝宝陪伴页）
+
+**需求**
+- 新增「复读鸭」功能陪伴宝宝：功能开启时屏幕出现一只鸭子，宝宝不说话后复读鸭说话，并伴随鸭子舞动。
+- 黑屏（blank）功能不要了，直接替换为复读鸭；功能键（Web 页面按钮 + 电源键轮转）放在「小智」后面。
+
+**方案（全程离线，不经过云端、不耗流量）**
+- 音频桥 `deploy/native/akuzhi-audio.c` 新增复读鸭模式：
+  - 控制码 `8` 进入 / `9` 退出；状态帧 `'D'`（1 字节）：`0x40` 待机、`0x41` 听到宝宝说话、`0x42` 开始复读、`0x43` 复读结束。
+  - 采集线程在 `duck_active` 时不再走 VAD / opus 上行，把 16k 单声道 PCM 写进内存（上限 8 秒）；待机时维护 5 帧（300ms）预录，开门前的声音不会丢字头；2 帧连续超自适应门限（`AKU_DUCK_MIN_THR`，默认 420）开始录音，宝宝停嘴 `DUCK_TAIL_MS=650ms` 收尾，按最后一次有声截到 +180ms，不到 200ms 当杂音丢掉。
+  - 播放线程在 `duck_play_pending` 时直接打开声卡播放录音：**默认 1.0x 原声**（`AKU_DUCK_PITCH` 可调 0.6~1.8），按整段 RMS 补 ≤3.5 倍温和增益，避免宝宝离得远时复读声太小；播放按 **16k** 单独打开声卡（`open_playback_at`），修掉 TTS 24k 采样率把 16k 录音放成 1.5 倍速变调的问题；复读中与结束后 `DUCK_ECHO_MS=450ms` 不录自己的回声。
+  - 进入时保存原 VAD 开关、退出时还原；`queue_pop_wait` / `play_thread` 被复读请求及时唤醒并优先播放，丢帧补 `free(f)` 避免泄漏。
+- Go 侧：
+  - `internal/voice/audio.go`：`frameDuck` / `ctrlDuckOn=8` / `ctrlDuckOff=9`、`SetOnDuck`、`Running()`、`DuckStart()` / `DuckStop()`。
+  - `internal/voice/client.go` 新增 `duck` 状态；云端每 60 秒强制重连时，复读鸭开着就**不重启音频桥**；`watchVAD` 在复读鸭期间不打开自动唤醒；`StopDuck` 退出后把 VAD 对齐到配置，避免默认关唤醒的设备又被 VAD 触发。
+  - `internal/voice/duck.go`：`StartDuck`（先占位防止重连打断 → 收尾会话 → 必要时单拉音频桥 → `DuckStart`；失败回滚并记 `error`）、`StopDuck`、`DuckState`（listening / hearing / talking / offline + 计数）、`onDuckFrame`。
+  - `cmd/akuzhi/main.go`：`POST /duck/start`、`POST /duck/stop`、`GET /duck/status`；`internal/chatclient/chatclient.go`：`DuckStart` / `DuckStop` / `DuckPoll`。
+  - `cmd/akucenter/main.go`：`Renderer.SetOnPage` 钩子统一接管进/出 duck 页（进页停音乐/电台、收尾聊天会话、让 akuzhi 进复读模式；离页退出复读并清状态）；400ms 轮询 `/duck/status` 刷新屏幕与日志（听到宝宝 / 开始复读 + 跳舞 / 待机）；如果 akuzhi 重启或页面刚切来还没进模式，每 2 秒自动补一次 `DuckStart` 自愈；复读鸭页渲染间隔 100ms（10fps）。
+  - `internal/render/duck.go` + `page.go`：新增小黄鸭页 —— 顶栏标题与状态、水洼地面、小黄鸭（身体/翅膀/腮红/嘴开合/眨眼/呆毛）、听到宝宝的三道声波、右侧气泡两行字（「宝宝说句话 / 我来复读」「在听宝宝 / 说话…」「嘎嘎复读! / 第 N 次」）、复读时 8 拍蹦跳 + 左右脚交替 + 翅膀扇动 + 飘音符；`staticKey` 进 tick 让 10fps 生效，删除 `blank` 渲染分支。
+  - `internal/xiaozhi/xiaozhi.go`：电源键轮转四态 `时钟 → 机器人 → 小智 → 复读鸭 → 时钟`，`State().power_click_cycle = ["clock","pet","chat","duck"]`；`Next()` 从小智(chat)进入时先 `Leave()` 收尾会话再 `DuckEnter`。
+  - 黑屏下架：`internal/webserver/web.go` `/api/page` 白名单去掉 `blank` 加 `duck`；`internal/voice/tools.go` `pageOf` 将「黑屏/关屏/息屏」改为「复读鸭/鸭鸭/鸭子」→ `duck`；`client.go` 能力描述改为 `duck 复读鸭`；`internal/webserver/assets/index.html` 页面按钮改为「时钟 / 机器人 / 小智 / 复读鸭 / 测试」，角标 `M23-r65`，状态栏与关于文案同步。
+- 单测：`internal/voice/duck_test.go`（`'D'` 帧状态机与计数、复读鸭语音路由、黑屏不再命中）、`internal/xiaozhi/xiaozhi_test.go`（四态轮转顺序与 `/api/state` 字段）、`internal/voice/tools_test.go` 更新；`go vet` 与 `go test ./internal/voice ./internal/xiaozhi ./internal/render ./internal/webserver ./internal/music` 全绿。
+
+**真机验证（2026-12-29，本地设备 192.168.0.108，音量未动）**
+- 部署：备份 `/opt/aku/akucenter/akucenter.r64.bak`、`bin/akuzhi.r64.bak`、`bin/akuzhi-audio.r64.bak`；`VERSION=M23-20261229-r65`；`akucenter` md5 `daed3f3a956453e7f69833ded6a56ac7`，`akuzhi` md5 `2c651061c1fe517c48c257017ebf6568`，设备端重编 `akuzhi-audio` md5 `3cfed38e95249eae226577b63a776c77`。
+- `GET /api/state`：`page=clock`，`xiaozhi.power_click_cycle=["clock","pet","chat","duck"]`；首页按钮顺序 `时钟 / 机器人 / 小智 / 复读鸭 / 测试`，不再有黑屏按钮。
+- `POST /api/page {"page":"duck"}` → akucenter 日志 `[duck] 进入复读鸭页（本地复读，不占云端流量）`；akuzhi 日志 `[duck] 进入复读鸭模式（原声复读）`、`[duck] 听到宝宝说话，开始录音`、`[duck] 宝宝说完，准备复读 … ms`、`[akuzhi-audio] 播放就绪 16000 Hz`、`[duck] 开始复读 … ms（原声）`、`[duck] 复读增益 2.59x（原声 RMS 1351）`；`/duck/status` 状态按 `hearing → talking → listening` 切换，`count` 递增；离页日志 `[duck] 离开复读鸭页`。
+- 说明：第一版默认 1.2x 变调，用户反馈「似乎不是原声音复读」，已改默认 1.0x 原声回放并加温和增益（`AKU_DUCK_PITCH` 仍可调）；同时修掉播放侧用 TTS 24k 采样率导致的 1.5 倍速变调。

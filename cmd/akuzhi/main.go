@@ -275,6 +275,23 @@ func serveHTTP(addr string, cli *voice.Client, d serverDeps) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(cli.Session())
 	})
+	// ---- r65：复读鸭（宝宝陪伴，本地录音复读，不走云端）----
+	mux.HandleFunc("POST /duck/start", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := cli.StartDuck(); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(cli.DuckState())
+	})
+	mux.HandleFunc("POST /duck/stop", func(w http.ResponseWriter, r *http.Request) {
+		cli.StopDuck()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cli.DuckState())
+	})
+	mux.HandleFunc("GET /duck/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cli.DuckState())
+	})
 	log.Printf("触发接口 http://%s/ask", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Printf("触发接口启动失败: %v", err)

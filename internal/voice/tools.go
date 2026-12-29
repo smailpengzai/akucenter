@@ -1100,8 +1100,8 @@ func pageOf(text string) (string, bool) {
 		return "music", true
 	case hasAny(text, "电台页", "显示电台"):
 		return "radio", true
-	case hasAny(text, "黑屏", "关屏", "息屏"):
-		return "blank", true
+	case hasAny(text, "复读鸭", "鸭鸭", "鸭子"):
+		return "duck", true
 	}
 	return "", false
 }

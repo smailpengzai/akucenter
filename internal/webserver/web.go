@@ -62,7 +62,7 @@ type Server struct {
 	AssetsDir string
 
 	// 屏幕镜像按「画面版本号」缓存：同一帧被多次请求只生成一次，
-	// 画面没变化（黑屏页 / 关秒数）时完全不生成。
+	// 画面没变化（关秒数）时完全不生成。
 	cacheMu  sync.Mutex
 	pngVer   uint64
 	pngBytes []byte
@@ -366,7 +366,7 @@ func (s *Server) setPage(w http.ResponseWriter, r *http.Request) {
 		body.Page = r.FormValue("page")
 	}
 	switch body.Page {
-	case "clock", "test", "blank", "radio", "pet", "music", "chat":
+	case "clock", "test", "radio", "pet", "music", "chat", "duck":
 		s.Rend.SetPage(body.Page)
 	default:
 		http.Error(w, "unknown page", http.StatusBadRequest)
